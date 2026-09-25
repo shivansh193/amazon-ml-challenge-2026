@@ -66,9 +66,35 @@ def test_soundex():
     assert len(soundex("lee")) == 4
 
 
+def test_read_id_map_and_merge_round_trip():
+    """read_id_map + merge_candidates: base-first, dedupe, cap per entity."""
+    from shared.blocking import merge_candidates
+    from shared.submission import read_id_map, write_candidate_pairs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "candidate_pairs.tsv"
+        write_candidate_pairs(
+            path, {"S1-1": ["S2-1"], "S1-2": []}, ["S1-1", "S1-2"],
+        )
+        loaded = read_id_map(path)
+        assert loaded == {"S1-1": ["S2-1"], "S1-2": []}, loaded
+
+    # base ordering preserved, extras appended and deduped
+    merged = merge_candidates({"S1-1": ["S2-9"], "S1-2": []}, loaded, max_candidates=20)
+    assert merged["S1-1"] == ["S2-9", "S2-1"], merged
+    assert merged["S1-2"] == [], merged
+    assert set(merged.keys()) == {"S1-1", "S1-2"}, set(merged.keys())
+
+    # hard cap is honored even when extras overflow
+    big_extras = {f"S-{i}" for i in range(50)}
+    capped = merge_candidates({"S1-1": []}, {"S1-1": list(big_extras)}, max_candidates=20)
+    assert len(capped["S1-1"]) == 20, capped
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
     test_write_matching_results_covers_all_ids_and_dedupes()
     test_soundex()
+    test_read_id_map_and_merge_round_trip()
     print("all shared/tests.py checks passed")

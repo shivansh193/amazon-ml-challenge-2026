@@ -68,6 +68,7 @@ from shared.blocking import (  # noqa: E402
     DEFAULT_MAX_TOKEN_DF,
     DEFAULT_MAX_TOKEN_DF_RATIO,
     block_candidates,
+    load_and_merge_candidates,
     normalize_records,
     records_lookup,
 )
@@ -196,6 +197,7 @@ def train_model(
     lr: float = 2e-5,
     seed: int = 42,
     use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     """Build training pairs from train_ground_truth.tsv, fine-tune a small
     encoder classifier. Returns (model_or_fallback, tokenizer_or_None)."""
@@ -204,6 +206,7 @@ def train_model(
     return _train_model_on(
         s1, s2, s3, gt, model_name, max_negatives_per_entity, max_candidates,
         max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed, use_phonetic,
+        extra_candidates,
     )
 
 
@@ -211,6 +214,7 @@ def _train_model_on(
     s1, s2, s3, gt, model_name: str, max_negatives_per_entity: int,
     max_candidates: int, max_token_df: int, max_token_df_ratio: float,
     epochs: int, batch_size: int, lr: float, seed: int, use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     truth = ground_truth_to_dict(gt)
 
@@ -228,6 +232,7 @@ def _train_model_on(
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     pairs, labels = build_pairs_labeled(
         candidates, truth, s1_records, other_records,
@@ -355,6 +360,7 @@ def local_validate(
     batch_size: int = 16,
     lr: float = 2e-5,
     use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, fine-tune
     ONLY on the train portion, block+predict on the val portion's source1
@@ -377,7 +383,7 @@ def local_validate(
     model, tokenizer = _train_model_on(
         s1_train, s2, s3, gt_train, model_name, max_negatives_per_entity,
         max_candidates, max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
-        use_phonetic,
+        use_phonetic, extra_candidates,
     )
 
     candidates = block(
@@ -385,6 +391,7 @@ def local_validate(
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     candidate_sizes = [len(v) for v in candidates.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -429,6 +436,11 @@ def main():
         help="disable the Soundex blocking pass (recall net for transliterated names)",
     )
     ap.add_argument(
+        "--extra-candidates", nargs="*", default=None,
+        help="union one or more external candidate_pairs.tsv files (e.g. from "
+        "approach 03's embedding retrieval) into this approach's blocked candidates",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
@@ -445,7 +457,7 @@ def main():
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
-            use_phonetic=use_phonetic,
+            use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
         )
         return
 
@@ -455,7 +467,7 @@ def main():
         max_candidates=args.max_candidates, max_token_df=args.max_token_df,
         max_token_df_ratio=args.max_token_df_ratio,
         epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
-        use_phonetic=use_phonetic,
+        use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
     )
 
     data = load_split(args.dataset_root, args.split)
@@ -467,6 +479,7 @@ def main():
         max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     matches = predict_matches(
         model, tokenizer, candidates, s1, s2, s3, args.threshold, batch_size=args.batch_size,
     )

@@ -38,6 +38,7 @@ import gc
 import pandas as pd
 import numpy as np
 
+from shared.submission import read_id_map
 from shared.text_utils import (
     STOPWORD_TOKENS,
     normalize_address_series,
@@ -276,3 +277,58 @@ def block_candidates(
             candidates[eid] = merged_ids
 
     return candidates
+
+
+def merge_candidates(
+    base: dict[str, list[str]],
+    extras: dict[str, list[str]],
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+) -> dict[str, list[str]]:
+    """Union a second candidate source into `base`, preserving base ordering
+    and capping per entity.
+
+    Base candidates are kept first (they carry the strongest IDF/ranking signal
+    from the primary blocking pass); extras are appended in order and deduped.
+    The union is then truncated to `max_candidates` -- the cap that
+    candidate_pairs.tsv is now scored on directly (smaller per-entity sets
+    rank higher), so we do not relax it when merging recall-heavy external
+    candidates (e.g. approach 3's embedding retrieval, which is the only one of
+    the four approaches that escapes the token-overlap recall ceiling).
+    """
+    merged = {eid: list(refs) for eid, refs in base.items()}
+    for eid, refs in extras.items():
+        slot = merged.setdefault(eid, [])
+        seen = set(slot)
+        for r in refs:
+            if r not in seen:
+                seen.add(r)
+                slot.append(r)
+        merged[eid] = merged[eid][:max_candidates]
+    return merged
+
+
+def load_and_merge_candidates(
+    candidates: dict[str, list[str]],
+    extra_paths: list[str],
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+) -> dict[str, list[str]]:
+    """Union one or more external candidate_pairs.tsv files into `candidates`.
+
+    Used to let approaches 1/2/4 (whose token-phonetic blocking has the
+    measured recall ceiling) inherit approach 3's embedding-retrieved
+    candidates, the only approach that escapes that ceiling. Each file is read
+    with shared.submission.read_id_map and merged via merge_candidates (base
+    ordering preserved, deduped, capped). Missing files are skipped with a
+    printed note rather than crashing the run.
+    """
+    if not extra_paths:
+        return candidates
+    merged = candidates
+    for path in extra_paths:
+        try:
+            extras = read_id_map(path)
+        except FileNotFoundError:
+            print(f"  [extra-candidates] not found, skipped: {path}")
+            continue
+        merged = merge_candidates(merged, extras, max_candidates)
+    return merged

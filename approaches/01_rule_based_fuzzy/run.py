@@ -35,6 +35,7 @@ from shared.blocking import (  # noqa: E402
     DEFAULT_MAX_TOKEN_DF,
     DEFAULT_MAX_TOKEN_DF_RATIO,
     block_candidates,
+    load_and_merge_candidates,
     normalize_records,
     records_lookup,
 )
@@ -126,9 +127,15 @@ def local_validate(
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     """Sweep thresholds on a held-out split of train/, report macro F_0.5 for
     each so you can pick --threshold with evidence instead of a guess.
+
+    `extra_candidates` is a list of candidate_pairs.tsv paths (e.g. from
+    approach 3's embedding retrieval) to union in before scoring, so you can
+    measure whether the recall-lift actually improves F_0.5 before spending a
+    submission on the ensemble.
     """
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
@@ -143,6 +150,7 @@ def local_validate(
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     candidate_sizes = [len(v) for v in candidates.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -178,6 +186,11 @@ def main():
         help="disable the Soundex blocking pass (recall net for transliterated names)",
     )
     ap.add_argument(
+        "--extra-candidates", nargs="*", default=None,
+        help="union one or more external candidate_pairs.tsv files (e.g. from "
+        "approach 03's embedding retrieval) into this approach's blocked candidates",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
@@ -190,6 +203,7 @@ def main():
             args.dataset_root, thresholds=[0.70, 0.75, 0.80, 0.82, 0.85, 0.90, 0.95],
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
+            extra_candidates=args.extra_candidates,
         )
         return
 
@@ -202,6 +216,7 @@ def main():
         max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     matches = score_and_match(candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)
