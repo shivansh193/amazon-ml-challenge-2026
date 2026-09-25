@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 from shared.blocking import (  # noqa: E402
     DEFAULT_MAX_CANDIDATES,
     DEFAULT_MAX_TOKEN_DF,
+    DEFAULT_MAX_TOKEN_DF_RATIO,
     block_candidates,
 )
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
@@ -234,19 +235,21 @@ def train_classifier(
     seed: int = 42,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_classifier_on(
-        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df
+        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df, max_token_df_ratio
     )
 
 
 def _train_classifier_on(
     s1, s2, s3, gt, max_negatives_per_entity: int, seed: int,
     max_candidates: int = DEFAULT_MAX_CANDIDATES, max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ):
     truth = ground_truth_to_dict(gt)
 
@@ -255,7 +258,10 @@ def _train_classifier_on(
     s3_records = _records_by_id(s3)
     other_records = {**s2_records, **s3_records}
 
-    candidates = block(s1, s2, s3, max_candidates=max_candidates, max_token_df=max_token_df)
+    candidates = block(
+        s1, s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+    )
 
     featurizer = Featurizer()
     all_records = list(s1_records.values()) + list(other_records.values())
@@ -330,6 +336,7 @@ def local_validate(
     max_negatives_per_entity: int = 5,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -350,10 +357,14 @@ def local_validate(
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
     clf, featurizer = _train_classifier_on(
-        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed, max_candidates, max_token_df,
+        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
+        max_candidates, max_token_df, max_token_df_ratio,
     )
 
-    candidates = block(s1_val, s2, s3, max_candidates=max_candidates, max_token_df=max_token_df)
+    candidates = block(
+        s1_val, s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+    )
 
     # recall ceiling: how many val entities have all-or-no true matches
     # reachable within their blocked candidates
@@ -389,6 +400,10 @@ def main():
     )
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
     ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
+    ap.add_argument(
+        "--max-token-df-ratio", type=float, default=DEFAULT_MAX_TOKEN_DF_RATIO,
+        help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
+    )
     args = ap.parse_args()
 
     if args.local_validate:
@@ -397,19 +412,24 @@ def main():
             thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio,
         )
         return
 
     clf, featurizer = train_classifier(
         args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
         max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+        max_token_df_ratio=args.max_token_df_ratio,
     )
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(s1, s2, s3, max_candidates=args.max_candidates, max_token_df=args.max_token_df)
+    candidates = block(
+        s1, s2, s3, max_candidates=args.max_candidates,
+        max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+    )
     matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)

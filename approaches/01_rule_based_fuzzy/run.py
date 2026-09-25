@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 from shared.blocking import (  # noqa: E402
     DEFAULT_MAX_CANDIDATES,
     DEFAULT_MAX_TOKEN_DF,
+    DEFAULT_MAX_TOKEN_DF_RATIO,
     block_candidates,
     normalize_records,
     records_lookup,
@@ -123,6 +124,7 @@ def local_validate(
     val_fraction: float = 0.2,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ):
     """Sweep thresholds on a held-out split of train/, report macro F_0.5 for
     each so you can pick --threshold with evidence instead of a guess.
@@ -135,7 +137,10 @@ def local_validate(
     s1_val = s1[s1["entity_id"].isin(val_ids)]
     truth = {k: v for k, v in ground_truth_to_dict(gt).items() if k in val_ids}
 
-    candidates = block(s1_val, s2, s3, max_candidates=max_candidates, max_token_df=max_token_df)
+    candidates = block(
+        s1_val, s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+    )
 
     candidate_sizes = [len(v) for v in candidates.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -163,6 +168,10 @@ def main():
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
     ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
     ap.add_argument(
+        "--max-token-df-ratio", type=float, default=DEFAULT_MAX_TOKEN_DF_RATIO,
+        help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
@@ -172,6 +181,7 @@ def main():
         local_validate(
             args.dataset_root, thresholds=[0.70, 0.75, 0.80, 0.82, 0.85, 0.90, 0.95],
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio,
         )
         return
 
@@ -179,7 +189,10 @@ def main():
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(s1, s2, s3, max_candidates=args.max_candidates, max_token_df=args.max_token_df)
+    candidates = block(
+        s1, s2, s3, max_candidates=args.max_candidates,
+        max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+    )
     matches = score_and_match(candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)

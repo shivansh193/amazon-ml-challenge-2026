@@ -36,6 +36,17 @@ from shared.text_utils import STOPWORD_TOKENS, normalize_address_series, normali
 
 DEFAULT_MAX_CANDIDATES = 20
 DEFAULT_MAX_TOKEN_DF = 200
+# The absolute cap above was calibrated on 400K-3M-record benchmark slices.
+# At the real corpus size (~10.3M "other" records), plenty of genuinely
+# discriminative tokens (a specific surname, a specific trade word) exceed a
+# fixed count of 200 purely from sheer volume, even at well under 0.1% of
+# the corpus -- measured on real data, this dropped tokens like "robinson"
+# and "brothers" entirely, leaving some entities with ZERO candidates and
+# capping blocking recall at ~29%. The effective cutoff is
+# max(max_token_df, max_token_df_ratio * other_pool_size), so the absolute
+# floor still applies to small pools (tests, quick samples) while large
+# pools get a cutoff that actually scales with corpus size.
+DEFAULT_MAX_TOKEN_DF_RATIO = 0.002
 MIN_TOKEN_LEN = 3
 MIN_DIGIT_TOKEN_LEN = 4
 
@@ -68,6 +79,31 @@ def _explode_name_tokens(records: pd.DataFrame) -> pd.DataFrame:
     return tmp
 
 
+def _explode_address_word_tokens(records: pd.DataFrame) -> pd.DataFrame:
+    """Same idea as _explode_name_tokens but over address words (street/area
+    names etc, not the digit tokens handled separately below).
+
+    Combining these into the same pool as name tokens for scoring matters a
+    lot in practice: a name made of two individually-common words (e.g.
+    "Robinson Group" -- "robinson" alone is shared by ~6.6K records, well
+    under the document-frequency cutoff but still far above max_candidates)
+    has nothing to break the tie among thousands of same-name-token
+    candidates on name alone. Address overlap ("hartford", "square") gives
+    the joint IDF-weighted score enough signal to correctly rank the true
+    match above same-surname noise instead of losing a coin flip on merge
+    order. Measured on the real data: this is what actually recovers the
+    "Robinson Group" case that surviving the document-frequency cutoff alone
+    did not fix.
+    """
+    tmp = records[["entity_id", "country"]].copy()
+    tmp["token"] = records["address"].str.split()
+    tmp = tmp.explode("token").dropna(subset=["token"])
+    tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
+    tmp = tmp[~tmp["token"].str.isdigit()]  # digits are handled by _explode_digit_tokens
+    tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
+    return tmp
+
+
 def _explode_digit_tokens(records: pd.DataFrame) -> pd.DataFrame:
     tmp = records[["entity_id", "country"]].copy()
     tmp["token"] = records["address"].str.split()
@@ -77,10 +113,19 @@ def _explode_digit_tokens(records: pd.DataFrame) -> pd.DataFrame:
 
 
 def _capped_join(
-    s1_tokens: pd.DataFrame, other_tokens: pd.DataFrame, max_token_df: int, max_candidates: int
+    s1_tokens: pd.DataFrame,
+    other_tokens: pd.DataFrame,
+    max_token_df: int,
+    max_candidates: int,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ) -> pd.DataFrame:
     """Join on (token, country), dropping tokens too common to be useful and
     capping the kept candidates per Source-1 entity by summed IDF.
+
+    The document-frequency cutoff is max(max_token_df, max_token_df_ratio *
+    other_pool_size) -- an absolute floor for small pools, a corpus-relative
+    cutoff for large ones. See DEFAULT_MAX_TOKEN_DF_RATIO's comment for why
+    a fixed absolute cap alone doesn't scale.
 
     Returns DataFrame[entity_id_s1, entity_id_other].
     """
@@ -89,11 +134,13 @@ def _capped_join(
         return empty
 
     doc_freq = other_tokens.groupby("token")["entity_id"].nunique()
-    good_tokens = doc_freq[doc_freq <= max_token_df].index
+    n_other = max(other_tokens["entity_id"].nunique(), 1)
+    effective_max_token_df = max(max_token_df, int(n_other * max_token_df_ratio))
+
+    good_tokens = doc_freq[doc_freq <= effective_max_token_df].index
     if len(good_tokens) == 0:
         return empty
 
-    n_other = max(other_tokens["entity_id"].nunique(), 1)
     idf = np.log(n_other / doc_freq.loc[good_tokens].clip(lower=1))
 
     s1_f = s1_tokens[s1_tokens["token"].isin(good_tokens)]
@@ -119,6 +166,7 @@ def block_candidates(
     s3: pd.DataFrame,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
 
@@ -129,20 +177,34 @@ def block_candidates(
     s1_records = normalize_records(s1)
     other_records = pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True)
 
-    name_matches = _capped_join(
-        _explode_name_tokens(s1_records), _explode_name_tokens(other_records),
-        max_token_df, max_candidates,
+    # Name words AND address words share one joint IDF-weighted pool, not two
+    # independent joins. This matters: a name made of two individually-common
+    # words ("Robinson Group" -- "robinson" alone is shared by ~6.6K records,
+    # under the doc-frequency cutoff but far above max_candidates) has
+    # nothing to break the tie among thousands of same-name-token candidates
+    # on name alone. Address overlap ("hartford", "square") gives the joint
+    # score enough signal to rank the true match above same-surname noise
+    # instead of losing a coin flip on merge order.
+    s1_text_tokens = pd.concat(
+        [_explode_name_tokens(s1_records), _explode_address_word_tokens(s1_records)], ignore_index=True
+    ).drop_duplicates(subset=["entity_id", "token"])
+    other_text_tokens = pd.concat(
+        [_explode_name_tokens(other_records), _explode_address_word_tokens(other_records)], ignore_index=True
+    ).drop_duplicates(subset=["entity_id", "token"])
+
+    text_matches = _capped_join(
+        s1_text_tokens, other_text_tokens, max_token_df, max_candidates, max_token_df_ratio,
     )
-    # DBA/trade-name recall net: shared PIN/building number regardless of
-    # name overlap. Capped separately (smaller max_token_df -- a shared
-    # digit token is a stronger, rarer signal than a shared name token).
+    # DBA/trade-name recall net: shared PIN/building number even when NEITHER
+    # name nor address words overlap at all. Capped separately (smaller
+    # max_token_df -- a shared digit token is a stronger, rarer signal).
     digit_matches = _capped_join(
         _explode_digit_tokens(s1_records), _explode_digit_tokens(other_records),
-        max(max_token_df // 4, 5), max_candidates,
+        max(max_token_df // 4, 5), max_candidates, max_token_df_ratio,
     )
 
     candidates: dict[str, list[str]] = {eid: [] for eid in s1_records["entity_id"]}
-    for eid, group in name_matches.groupby("entity_id_s1")["entity_id_other"]:
+    for eid, group in text_matches.groupby("entity_id_s1")["entity_id_other"]:
         candidates[eid] = list(group)
     for eid, group in digit_matches.groupby("entity_id_s1")["entity_id_other"]:
         merged_ids = list(dict.fromkeys(candidates.get(eid, []) + list(group)))[:max_candidates]
