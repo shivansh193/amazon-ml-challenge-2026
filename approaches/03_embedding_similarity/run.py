@@ -361,7 +361,8 @@ def local_validate(
 
     candidates_with_scores = nearest_neighbor_candidates(
         s1_ids, s1_emb, other_ids, other_emb, top_k,
-        index_kind="flat",  # val pool is small; exact search for a trustworthy score
+        use_faiss=use_faiss, index_kind=index_kind, nlist=nlist,
+        hnsw_m=hnsw_m, hnsw_ef=hnsw_ef, max_bytes=max_bytes,
     )
 
     candidate_sizes = [len(v) for v in candidates_with_scores.values()]
