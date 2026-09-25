@@ -9,6 +9,7 @@ dataset/train/*.tsv
 dataset/test/*.tsv
 !dataset/train/.gitkeep
 !dataset/test/.gitkeep
+*.zip
 
 # model artifacts
 *.bin

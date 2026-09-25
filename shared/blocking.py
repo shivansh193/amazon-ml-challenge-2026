@@ -1,0 +1,151 @@
+"""Vectorized, document-frequency-capped candidate blocking, shared by any
+approach that wants a recall-favoring candidate set without choking at real
+scale.
+
+SCALE NOTE: the real dataset is ~2.2M Source-1 / ~5M Source-2+3 records in
+train alone. A naive Python inverted index that unions every entity sharing
+any name token blows up on common tokens -- a token shared by tens of
+thousands of businesses would explode both the candidate set and the
+runtime. Amazon's guidance is explicit about this: blocking has to scale,
+and candidate_pairs.tsv is scored on the final ranking (a smaller candidate
+set per Source-1 entity ranks higher, independent of leaderboard score). So
+this is a vectorized pandas pipeline, not a per-row Python loop:
+
+  1. Normalize name/address for the whole DataFrame at once
+     (shared.text_utils's *_series functions), not row by row.
+  2. Explode names into (entity_id, token, country) rows.
+  3. Compute each token's document frequency on the "other" side and DROP
+     tokens above max_token_df entirely before joining -- an overly-common
+     token is not discriminative and would otherwise turn a single pandas
+     merge into a combinatorial explosion.
+  4. Join Source-1 tokens to "other" tokens on (token, country), score each
+     (s1, other) pair by summed inverse-document-frequency of shared
+     tokens, and keep only the top max_candidates per Source-1 entity.
+  5. Union in a second, separately-capped pass over numeric address tokens
+     (PIN codes / building numbers) for DBA/trade-name recall.
+
+Every approach doing its own matching model on top of this still gets to be
+a genuinely different approach -- the diversity is meant to live in the
+matching model (rule-based threshold vs. trained classifier vs. embeddings
+vs. cross-encoder), not in re-deriving the same blocking primitive four ways.
+"""
+import pandas as pd
+import numpy as np
+
+from shared.text_utils import STOPWORD_TOKENS, normalize_address_series, normalize_name_series
+
+DEFAULT_MAX_CANDIDATES = 20
+DEFAULT_MAX_TOKEN_DF = 200
+MIN_TOKEN_LEN = 3
+MIN_DIGIT_TOKEN_LEN = 4
+
+
+def normalize_records(df: pd.DataFrame) -> pd.DataFrame:
+    """entity_id, business_name, business_address, country -> entity_id, name, address, country (all normalized, vectorized)."""
+    out = df[["entity_id"]].copy()
+    out["name"] = normalize_name_series(df["business_name"])
+    out["address"] = normalize_address_series(df["business_address"])
+    out["country"] = df["country"].str.strip().str.lower()
+    return out
+
+
+def records_lookup(records: pd.DataFrame) -> dict[str, dict]:
+    """normalize_records() output -> dict[entity_id, {name, address, country}]."""
+    return {
+        eid: {"name": name, "address": address, "country": country}
+        for eid, name, address, country in zip(
+            records["entity_id"], records["name"], records["address"], records["country"]
+        )
+    }
+
+
+def _explode_name_tokens(records: pd.DataFrame) -> pd.DataFrame:
+    tmp = records[["entity_id", "country"]].copy()
+    tmp["token"] = records["name"].str.split()
+    tmp = tmp.explode("token").dropna(subset=["token"])
+    tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
+    tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
+    return tmp
+
+
+def _explode_digit_tokens(records: pd.DataFrame) -> pd.DataFrame:
+    tmp = records[["entity_id", "country"]].copy()
+    tmp["token"] = records["address"].str.split()
+    tmp = tmp.explode("token").dropna(subset=["token"])
+    tmp = tmp[tmp["token"].str.isdigit() & (tmp["token"].str.len() >= MIN_DIGIT_TOKEN_LEN)]
+    return tmp
+
+
+def _capped_join(
+    s1_tokens: pd.DataFrame, other_tokens: pd.DataFrame, max_token_df: int, max_candidates: int
+) -> pd.DataFrame:
+    """Join on (token, country), dropping tokens too common to be useful and
+    capping the kept candidates per Source-1 entity by summed IDF.
+
+    Returns DataFrame[entity_id_s1, entity_id_other].
+    """
+    empty = pd.DataFrame(columns=["entity_id_s1", "entity_id_other"])
+    if s1_tokens.empty or other_tokens.empty:
+        return empty
+
+    doc_freq = other_tokens.groupby("token")["entity_id"].nunique()
+    good_tokens = doc_freq[doc_freq <= max_token_df].index
+    if len(good_tokens) == 0:
+        return empty
+
+    n_other = max(other_tokens["entity_id"].nunique(), 1)
+    idf = np.log(n_other / doc_freq.loc[good_tokens].clip(lower=1))
+
+    s1_f = s1_tokens[s1_tokens["token"].isin(good_tokens)]
+    other_f = other_tokens[other_tokens["token"].isin(good_tokens)]
+    if s1_f.empty or other_f.empty:
+        return empty
+
+    merged = s1_f.merge(other_f, on=["token", "country"], suffixes=("_s1", "_other"))
+    if merged.empty:
+        return empty
+
+    merged["weight"] = merged["token"].map(idf).astype(float)
+    scored = merged.groupby(["entity_id_s1", "entity_id_other"])["weight"].sum().reset_index()
+    scored = scored.sort_values(["entity_id_s1", "weight"], ascending=[True, False])
+    scored["_rank"] = scored.groupby("entity_id_s1").cumcount()
+    top = scored[scored["_rank"] < max_candidates]
+    return top[["entity_id_s1", "entity_id_other"]]
+
+
+def block_candidates(
+    s1: pd.DataFrame,
+    s2: pd.DataFrame,
+    s3: pd.DataFrame,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+) -> dict[str, list[str]]:
+    """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
+
+    Every Source-1 id gets an entry (possibly empty). Candidate lists are
+    capped at `max_candidates` -- required for scalability and now also
+    scored directly (smaller candidate sets rank higher).
+    """
+    s1_records = normalize_records(s1)
+    other_records = pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True)
+
+    name_matches = _capped_join(
+        _explode_name_tokens(s1_records), _explode_name_tokens(other_records),
+        max_token_df, max_candidates,
+    )
+    # DBA/trade-name recall net: shared PIN/building number regardless of
+    # name overlap. Capped separately (smaller max_token_df -- a shared
+    # digit token is a stronger, rarer signal than a shared name token).
+    digit_matches = _capped_join(
+        _explode_digit_tokens(s1_records), _explode_digit_tokens(other_records),
+        max(max_token_df // 4, 5), max_candidates,
+    )
+
+    candidates: dict[str, list[str]] = {eid: [] for eid in s1_records["entity_id"]}
+    for eid, group in name_matches.groupby("entity_id_s1")["entity_id_other"]:
+        candidates[eid] = list(group)
+    for eid, group in digit_matches.groupby("entity_id_s1")["entity_id_other"]:
+        merged_ids = list(dict.fromkeys(candidates.get(eid, []) + list(group)))[:max_candidates]
+        candidates[eid] = merged_ids
+
+    return candidates

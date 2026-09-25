@@ -1,10 +1,13 @@
 """Approach 2: Classical ML classifier on engineered similarity features.
 
-Blocking is structurally the same recall-favoring idea as approach 1 (an
-inverted index on normalized-name tokens gated by exact country match, plus a
-digit-token index over PIN/building numbers for DBA/trade-name recall) -- the
-diversity between approaches is meant to live in the *matching model*, not
-necessarily the blocking.
+Blocking uses the shared, scalable pandas pipeline in shared/blocking.py --
+the real dataset is ~2.2M Source-1 / ~5M Source-2+3 records, and a naive
+per-row Python inverted index (this file's first draft) chokes at that
+scale and produces unbounded candidate sets. See shared/blocking.py's
+docstring for why: document-frequency capping + a hard per-entity candidate
+cap, both required now that candidate_pairs.tsv is explicitly scored on the
+final ranking (smaller candidate sets rank higher). The diversity between
+approaches lives in the *matching model*, not the blocking.
 
 The matching model here is a trained gradient-boosted classifier
 (xgboost.XGBClassifier), not a hand-tuned threshold: every blocked candidate
@@ -26,11 +29,9 @@ lands (see local_validate() below):
 import argparse
 import random
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 from rapidfuzz import fuzz
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -39,6 +40,11 @@ from xgboost import XGBClassifier
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from shared.blocking import (  # noqa: E402
+    DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MAX_TOKEN_DF,
+    block_candidates,
+)
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
@@ -84,49 +90,8 @@ def _records_by_id(df) -> dict[str, dict]:
     return {row.entity_id: _normalize_record(row) for row in df.itertuples(index=False)}
 
 
-def _build_indexes(records: dict[str, dict]):
-    """Return (name_token_index, address_digit_index) built from normalized
-    records: token -> set(entity_id)."""
-    name_index: dict[str, set] = defaultdict(set)
-    addr_index: dict[str, set] = defaultdict(set)
-    for eid, rec in records.items():
-        for tok in rec["name_tokens"]:
-            name_index[tok].add(eid)
-        for tok in rec["digit_tokens"]:
-            addr_index[tok].add(eid)
-    return name_index, addr_index
-
-
-def block(s1, s2, s3):
-    """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
-
-    Recall-favoring: inverted index on normalized-name tokens gated by exact
-    country match, unioned with a digit-token (PIN/building number) index
-    that ignores country/name overlap entirely to catch DBA/trade-name cases.
-    """
-    records2 = _records_by_id(s2)
-    records3 = _records_by_id(s3)
-    name_idx2, addr_idx2 = _build_indexes(records2)
-    name_idx3, addr_idx3 = _build_indexes(records3)
-
-    candidates: dict[str, list[str]] = {}
-    for row in s1.itertuples(index=False):
-        rec_a = _normalize_record(row)
-        found: set[str] = set()
-        for tok in rec_a["name_tokens"]:
-            for cid in name_idx2.get(tok, ()):
-                if records2[cid]["country"] == rec_a["country"]:
-                    found.add(cid)
-            for cid in name_idx3.get(tok, ()):
-                if records3[cid]["country"] == rec_a["country"]:
-                    found.add(cid)
-        for tok in rec_a["digit_tokens"]:
-            found.update(addr_idx2.get(tok, ()))
-            found.update(addr_idx3.get(tok, ()))
-
-        candidates[row.entity_id] = sorted(found)
-
-    return candidates
+# re-exported for test_run.py / anyone importing this module's `block`
+block = block_candidates
 
 
 class Featurizer:
@@ -267,15 +232,22 @@ def train_classifier(
     dataset_root: str,
     max_negatives_per_entity: int = 5,
     seed: int = 42,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    max_token_df: int = DEFAULT_MAX_TOKEN_DF,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
-    return _train_classifier_on(s1, s2, s3, gt, max_negatives_per_entity, seed)
+    return _train_classifier_on(
+        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df
+    )
 
 
-def _train_classifier_on(s1, s2, s3, gt, max_negatives_per_entity: int, seed: int):
+def _train_classifier_on(
+    s1, s2, s3, gt, max_negatives_per_entity: int, seed: int,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES, max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+):
     truth = ground_truth_to_dict(gt)
 
     s1_records = _records_by_id(s1)
@@ -283,7 +255,7 @@ def _train_classifier_on(s1, s2, s3, gt, max_negatives_per_entity: int, seed: in
     s3_records = _records_by_id(s3)
     other_records = {**s2_records, **s3_records}
 
-    candidates = block(s1, s2, s3)
+    candidates = block(s1, s2, s3, max_candidates=max_candidates, max_token_df=max_token_df)
 
     featurizer = Featurizer()
     all_records = list(s1_records.values()) + list(other_records.values())
@@ -356,6 +328,8 @@ def local_validate(
     val_fraction: float = 0.2,
     seed: int = 42,
     max_negatives_per_entity: int = 5,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    max_token_df: int = DEFAULT_MAX_TOKEN_DF,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -376,18 +350,21 @@ def local_validate(
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
     clf, featurizer = _train_classifier_on(
-        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
+        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed, max_candidates, max_token_df,
     )
 
-    candidates = block(s1_val, s2, s3)
+    candidates = block(s1_val, s2, s3, max_candidates=max_candidates, max_token_df=max_token_df)
 
     # recall ceiling: how many val entities have all-or-no true matches
     # reachable within their blocked candidates
+    candidate_sizes = [len(v) for v in candidates.values()]
+    avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
     reachable = sum(
         1 for s1_id, matched in truth_val.items()
         if not matched or matched & set(candidates.get(s1_id, []))
     )
     print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
+    print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
     for threshold in thresholds:
         matches = predict_matches(clf, featurizer, candidates, s1_val, s2, s3, threshold)
@@ -410,6 +387,8 @@ def main():
         "--max-negatives-per-entity", type=int, default=5,
         help="cap on sampled negative candidates per source1 entity during training",
     )
+    ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
+    ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
     args = ap.parse_args()
 
     if args.local_validate:
@@ -417,18 +396,20 @@ def main():
             args.dataset_root,
             thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
             max_negatives_per_entity=args.max_negatives_per_entity,
+            max_candidates=args.max_candidates, max_token_df=args.max_token_df,
         )
         return
 
     clf, featurizer = train_classifier(
         args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
+        max_candidates=args.max_candidates, max_token_df=args.max_token_df,
     )
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(s1, s2, s3)
+    candidates = block(s1, s2, s3, max_candidates=args.max_candidates, max_token_df=args.max_token_df)
     matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)

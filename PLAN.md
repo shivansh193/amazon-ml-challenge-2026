@@ -3,6 +3,16 @@
 Challenge window: 25 Sep 2026 00:00 IST → 27 Sep 2026 23:59 IST (3 days).
 5 submissions/day/team, reset daily (15 total across the challenge).
 
+**Mid-challenge update from Amazon**: `candidate_pairs.tsv` is explicitly
+scored on the final ranking now (independent of the leaderboard) — a smaller
+candidate set per Source-1 entity ranks higher, since Amazon's real system
+resolves entities across billions of records and blocking has to scale. The
+real dataset backs this up: ~2.2M Source-1 / ~5M Source-2+3 records in train
+alone. Use `shared/blocking.py` for candidate generation (vectorized,
+document-frequency capped, hard per-entity cap) rather than a hand-rolled
+inverted index -- a naive one won't scale and will blow past what's useful
+for ranking anyway.
+
 ## Why 4 separate approaches instead of 4 pipeline stages
 
 If we split by stage (one person on blocking, one on features, one on the

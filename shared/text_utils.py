@@ -49,3 +49,34 @@ def normalize_address(address: str) -> str:
 
 def tokenize(text: str, min_len: int = 3) -> list[str]:
     return [t for t in text.split() if len(t) >= min_len and t not in STOPWORD_TOKENS]
+
+
+def normalize_name_series(names):
+    """Vectorized equivalent of normalize_name() for a pandas Series.
+
+    At millions-of-rows scale, a Python-level .apply(normalize_name) is far
+    slower than pandas' vectorized .str methods -- use this for bulk
+    preprocessing, and normalize_name() for one-off/scoring-time calls.
+    """
+    import re as _re
+
+    s = names.str.lower().str.strip()
+    s = s.str.replace("&", " and ", regex=False)
+    s = s.str.replace(r"[^\w\s]", " ", regex=True)
+    s = s.str.replace(r"\s+", " ", regex=True).str.strip()
+    for suffix in LEGAL_SUFFIXES:
+        pattern = r"\s" + _re.escape(suffix) + r"$"
+        s = s.str.replace(pattern, "", regex=True)
+    return s
+
+
+def normalize_address_series(addresses):
+    """Vectorized equivalent of normalize_address() for a pandas Series."""
+    a = addresses.str.lower().str.replace(LANDMARK_PATTERN, "", regex=True).str.strip()
+    a = a.str.replace("&", " and ", regex=False)
+    a = a.str.replace(r"[^\w\s]", " ", regex=True)
+    a = a.str.replace(r"\s+", " ", regex=True).str.strip()
+    # expand abbreviations token-by-token (still vectorized: one regex pass per abbrev)
+    for abbr, full in ADDRESS_ABBREVIATIONS.items():
+        a = a.str.replace(rf"\b{abbr}\b", full, regex=True)
+    return a

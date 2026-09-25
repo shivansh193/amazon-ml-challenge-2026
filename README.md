@@ -10,6 +10,18 @@ in particular: no external data/API lookups (instant disqualification), final
 model must be MIT/Apache-2.0 licensed and <=8B parameters, and every Source 1
 test entity must appear in the submission.
 
+**Update from Amazon (25 Sep, mid-challenge email — see `docs/`)**:
+`candidate_pairs.tsv` is explicitly part of final ranking now, independent of
+the leaderboard. Blocking has to scale (Amazon resolves entities across
+billions of records) and **a smaller candidate set per Source-1 entity ranks
+higher**. This isn't just a style preference — the real dataset is ~2.2M
+Source-1 / ~5M Source-2+3 records in train alone (similar in test), so a
+naive blocking implementation that doesn't cap candidates per entity will
+also just be too slow/memory-heavy to finish. All approaches should generate
+candidates through `shared/blocking.py` (vectorized, document-frequency
+capped, hard per-entity cap) rather than a hand-rolled inverted index — see
+that module's docstring for why.
+
 ## Strategy
 
 Rather than one team-wide pipeline, we're running **4 independent
@@ -42,27 +54,29 @@ pip install -r requirements-common.txt
 pip install -r approaches/<your-approach>/requirements.txt
 ```
 
-**Dataset**: only the team leader has portal access. Once downloaded, place
-the organizer's `student_resource/dataset/` contents into this repo's
-`dataset/` folder:
+**Dataset**: already downloaded and placed in this repo's `dataset/` folder
+(only the team leader has portal access — get the raw files from them
+directly, e.g. drive/zip, not via git):
 
 ```
 dataset/
 ├── train/
-│   ├── train_source1.tsv
-│   ├── train_source2.tsv
-│   ├── train_source3.tsv
-│   └── train_ground_truth.tsv
+│   ├── train_source1.tsv       (2.2M rows)
+│   ├── train_source2.tsv       (5.0M rows)
+│   ├── train_source3.tsv       (5.3M rows)
+│   └── train_ground_truth.tsv  (2.2M rows)
 └── test/
-    ├── test_source1.tsv
-    ├── test_source2.tsv
-    └── test_source3.tsv
+    ├── test_source1.tsv        (1.7M rows)
+    ├── test_source2.tsv        (4.9M rows)
+    └── test_source3.tsv        (5.1M rows)
 ```
 
-Also copy the organizer's `utils/validate_submission.py` into `shared/` (or
-run it from wherever the leader downloaded `student_resource/`) — it's the
-official format checker and catches rejection-causing mistakes before you
-spend a submission on the portal:
+`dataset/` is gitignored (huge + only the leader has redistribution rights
+from the portal) — if you're setting up a fresh clone, get the raw files
+from the team leader, not from git.
+
+The organizer's format checker is in `utils/validate_submission.py` — run it
+before spending a submission on the portal:
 
 ```bash
 python3 utils/validate_submission.py \
@@ -70,9 +84,6 @@ python3 utils/validate_submission.py \
   --candidate output/<approach>/candidate_pairs.tsv \
   --test-dir dataset/test
 ```
-
-`dataset/` is gitignored (large + only the leader has redistribution rights
-from the portal) — share it with the team directly (drive/zip), not via git.
 
 ## Running an approach
 
@@ -89,6 +100,14 @@ Outputs land in `output/<approach>/matching_results.tsv` and
 ## Shared library (`shared/`)
 
 - `data_loader.py` — load the tab-separated source/ground-truth files.
+- `text_utils.py` — name/address normalization (legal suffixes, address
+  abbreviations, landmark stripping), both row-level and vectorized
+  (`*_series`) variants for bulk preprocessing at millions-of-rows scale.
+- `blocking.py` — `block_candidates()`, the shared vectorized/
+  document-frequency-capped candidate generator every approach should use.
+  Read its docstring before writing a new blocking implementation — a naive
+  per-row inverted index does not scale to this dataset's real size and
+  produces unbounded candidate sets, which now directly hurts your ranking.
 - `eval.py` — `macro_f_beta()`, the exact metric the portal uses, for scoring
   your own held-out validation split (`train_val_split()`) before submitting.
 - `submission.py` — write correctly-formatted `matching_results.tsv` /
