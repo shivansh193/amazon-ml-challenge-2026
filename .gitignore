@@ -9,7 +9,12 @@ dataset/train/*.tsv
 dataset/test/*.tsv
 !dataset/train/.gitkeep
 !dataset/test/.gitkeep
+dataset/dataset-metadata.json
 *.zip
+
+# local Kaggle deployment staging/output, not reusable source
+kaggle_code_staging/
+kaggle_kernel_output/
 
 # model artifacts
 *.bin

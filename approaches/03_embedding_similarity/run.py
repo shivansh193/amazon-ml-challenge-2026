@@ -148,18 +148,56 @@ def _try_import_faiss():
         return None
 
 
-def build_index(embeddings: np.ndarray, use_faiss: bool = True):
+APPROX_INDEX_THRESHOLD = 50_000
+DEFAULT_NPROBE = 16
+
+
+def build_index(
+    embeddings: np.ndarray,
+    use_faiss: bool = True,
+    use_approx: bool | None = None,
+    nlist: int | None = None,
+    nprobe: int = DEFAULT_NPROBE,
+):
     """Nearest-neighbor index over L2-normalized embeddings (inner product ==
     cosine similarity). Returns (kind, backing_object); `use_faiss=False` is
     exposed purely so tests can exercise the numpy fallback path even in an
     environment where faiss IS installed.
+
+    `use_approx=None` (default) auto-picks: exact IndexFlatIP below
+    APPROX_INDEX_THRESHOLD vectors (matches existing test expectations at
+    small scale), IVF above it. Exact search is O(n) per query -- at the
+    real ~10.3M-record Source-2/3 pool that's on the order of petaflops for
+    a few hundred thousand queries, realistically hours on CPU-only faiss.
+    IVF trades a small amount of recall for a large constant-factor speedup
+    by only searching `nprobe` of `nlist` clusters per query.
     """
     if embeddings.shape[0] == 0:
         return ("empty", None)
 
+    n, dim = embeddings.shape
+    if use_approx is None:
+        use_approx = n > APPROX_INDEX_THRESHOLD
+
     faiss = _try_import_faiss() if use_faiss else None
     if faiss is not None:
-        index = faiss.IndexFlatIP(embeddings.shape[1])
+        if use_approx:
+            if nlist is None:
+                nlist = max(100, min(4096, int(n ** 0.5)))
+            quantizer = faiss.IndexFlatIP(dim)
+            index = faiss.IndexIVFFlat(quantizer, dim, nlist, faiss.METRIC_INNER_PRODUCT)
+            rng = np.random.default_rng(0)
+            train_size = min(n, max(nlist * 40, 100_000))
+            train_sample = (
+                embeddings[rng.choice(n, size=train_size, replace=False)]
+                if train_size < n else embeddings
+            )
+            index.train(train_sample.astype(np.float32))
+            index.add(embeddings.astype(np.float32))
+            index.nprobe = nprobe
+            return ("faiss", index)
+
+        index = faiss.IndexFlatIP(dim)
         index.add(embeddings.astype(np.float32))
         return ("faiss", index)
 
@@ -211,6 +249,7 @@ def search_index(index, query_embeddings: np.ndarray, top_k: int):
 def nearest_neighbor_candidates(
     s1_ids: list[str], s1_emb: np.ndarray, other_ids: list[str], other_emb: np.ndarray,
     top_k: int, use_faiss: bool = True,
+    use_approx: bool | None = None, nlist: int | None = None, nprobe: int = DEFAULT_NPROBE,
 ) -> dict[str, list[tuple[str, float]]]:
     """dict[s1_entity_id, list[(candidate_entity_id, cosine_sim)]], sorted
     descending by similarity, capped at top_k. Every s1 id gets an entry
@@ -221,7 +260,7 @@ def nearest_neighbor_candidates(
     if not s1_ids or not other_ids:
         return candidates
 
-    index = build_index(other_emb, use_faiss=use_faiss)
+    index = build_index(other_emb, use_faiss=use_faiss, use_approx=use_approx, nlist=nlist, nprobe=nprobe)
     scores, indices = search_index(index, s1_emb, top_k)
 
     n_other = len(other_ids)
@@ -258,6 +297,9 @@ def local_validate(
     val_fraction: float = 0.2,
     batch_size: int = DEFAULT_BATCH_SIZE,
     embed_fn=None,
+    use_approx: bool | None = None,
+    nlist: int | None = None,
+    nprobe: int = DEFAULT_NPROBE,
 ):
     """Sweep thresholds on a held-out split of train/, report the blocking
     (retrieval) recall ceiling, avg candidates/entity, and macro F_0.5 per
@@ -278,7 +320,10 @@ def local_validate(
     other_df = pd.concat([s2, s3], ignore_index=True)
     other_ids, other_emb = embed_records(other_df, embed_fn, batch_size=batch_size)
 
-    candidates_with_scores = nearest_neighbor_candidates(s1_ids, s1_emb, other_ids, other_emb, top_k)
+    candidates_with_scores = nearest_neighbor_candidates(
+        s1_ids, s1_emb, other_ids, other_emb, top_k,
+        use_approx=use_approx, nlist=nlist, nprobe=nprobe,
+    )
 
     candidate_sizes = [len(v) for v in candidates_with_scores.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -309,13 +354,22 @@ def main():
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
+    ap.add_argument(
+        "--exact-index", action="store_true",
+        help=f"force exact IndexFlatIP search even above {APPROX_INDEX_THRESHOLD} records "
+             "(slow at real scale -- only for small debugging runs)",
+    )
+    ap.add_argument("--nlist", type=int, default=None, help="IVF cluster count (auto by default)")
+    ap.add_argument("--nprobe", type=int, default=DEFAULT_NPROBE, help="IVF clusters searched per query")
     args = ap.parse_args()
+    use_approx = False if args.exact_index else None
 
     if args.local_validate:
         local_validate(
             args.dataset_root,
             thresholds=[0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
             model_name=args.model_name, top_k=args.top_k, batch_size=args.batch_size,
+            use_approx=use_approx, nlist=args.nlist, nprobe=args.nprobe,
         )
         return
 
@@ -328,7 +382,10 @@ def main():
     other_df = pd.concat([s2, s3], ignore_index=True)
     other_ids, other_emb = embed_records(other_df, embed_fn, batch_size=args.batch_size)
 
-    candidates_with_scores = nearest_neighbor_candidates(s1_ids, s1_emb, other_ids, other_emb, args.top_k)
+    candidates_with_scores = nearest_neighbor_candidates(
+        s1_ids, s1_emb, other_ids, other_emb, args.top_k,
+        use_approx=use_approx, nlist=args.nlist, nprobe=args.nprobe,
+    )
     matches = apply_threshold(candidates_with_scores, args.threshold)
     candidates = {k: [c for c, _ in v] for k, v in candidates_with_scores.items()}
 
