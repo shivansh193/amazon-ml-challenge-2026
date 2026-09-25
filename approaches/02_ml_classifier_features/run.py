@@ -236,20 +236,22 @@ def train_classifier(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    use_phonetic: bool = True,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_classifier_on(
-        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df, max_token_df_ratio
+        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df,
+        max_token_df_ratio, use_phonetic,
     )
 
 
 def _train_classifier_on(
     s1, s2, s3, gt, max_negatives_per_entity: int, seed: int,
     max_candidates: int = DEFAULT_MAX_CANDIDATES, max_token_df: int = DEFAULT_MAX_TOKEN_DF,
-    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO, use_phonetic: bool = True,
 ):
     truth = ground_truth_to_dict(gt)
 
@@ -261,6 +263,7 @@ def _train_classifier_on(
     candidates = block(
         s1, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
 
     featurizer = Featurizer()
@@ -337,6 +340,7 @@ def local_validate(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    use_phonetic: bool = True,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -358,12 +362,13 @@ def local_validate(
 
     clf, featurizer = _train_classifier_on(
         s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
-        max_candidates, max_token_df, max_token_df_ratio,
+        max_candidates, max_token_df, max_token_df_ratio, use_phonetic,
     )
 
     candidates = block(
         s1_val, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
 
     # recall ceiling: how many val entities have all-or-no true matches
@@ -404,7 +409,13 @@ def main():
         "--max-token-df-ratio", type=float, default=DEFAULT_MAX_TOKEN_DF_RATIO,
         help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
     )
+    ap.add_argument(
+        "--no-phonetic", action="store_true",
+        help="disable the Soundex blocking pass (recall net for transliterated names)",
+    )
     args = ap.parse_args()
+
+    use_phonetic = not args.no_phonetic
 
     if args.local_validate:
         local_validate(
@@ -412,14 +423,14 @@ def main():
             thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-            max_token_df_ratio=args.max_token_df_ratio,
+            max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
         )
         return
 
     clf, featurizer = train_classifier(
         args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
         max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-        max_token_df_ratio=args.max_token_df_ratio,
+        max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
     )
 
     data = load_split(args.dataset_root, args.split)
@@ -429,6 +440,7 @@ def main():
     candidates = block(
         s1, s2, s3, max_candidates=args.max_candidates,
         max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
     matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
 

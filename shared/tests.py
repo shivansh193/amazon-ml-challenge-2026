@@ -8,6 +8,7 @@ from pathlib import Path
 
 from shared.eval import f_beta_for_entity, macro_f_beta
 from shared.submission import write_matching_results
+from shared.text_utils import soundex
 
 
 def test_f_beta_for_entity():
@@ -49,8 +50,25 @@ def test_write_matching_results_covers_all_ids_and_dedupes():
         assert set(rows["S1-1"].split(",")) == {"S2-1", "S3-1"}
 
 
+def test_soundex():
+    # classic Soundex reference values
+    assert soundex("robert") == "r163"
+    assert soundex("rupert") == "r163"
+    # transliteration/typo variants collapse to the same key
+    assert soundex("krishna") == soundex("krisna")
+    assert soundex("smith") == soundex("smyth")
+    # same code across h/w collapses, across vowels repeats
+    assert soundex("ashcraft") == "a261"
+    # no usable letters -> empty key, callers drop it
+    assert soundex("78432") == ""
+    assert soundex("") == ""
+    # always 4 chars
+    assert len(soundex("lee")) == 4
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
     test_write_matching_results_covers_all_ids_and_dedupes()
+    test_soundex()
     print("all shared/tests.py checks passed")

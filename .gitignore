@@ -4,6 +4,9 @@ __pycache__/
 venv/
 *.egg-info/
 
+# session/tooling-local config (taste, prefs, etc.) -- not part of the solution
+.commandcode/
+
 # raw dataset (only the team leader has portal access; don't commit large/possibly restricted data)
 dataset/train/*.tsv
 dataset/test/*.tsv

@@ -23,6 +23,44 @@ LANDMARK_PATTERN = re.compile(r"\b(near|opp|opposite|behind|next to)\b.*")
 
 STOPWORD_TOKENS = {"the", "and", "of", "a", "an", "in", "at"}
 
+_SOUNDEX_DIGITS = {
+    **dict.fromkeys("bfpv", "1"),
+    **dict.fromkeys("cgjkqsxz", "2"),
+    **dict.fromkeys("dt", "3"),
+    "l": "4",
+    **dict.fromkeys("mn", "5"),
+    "r": "6",
+}
+_SOUNDEX_SKIP = set("hw")        # same-code consonants separated by h/w collapse
+_SOUNDEX_VOWELS = set("aeiouy")  # vowels separate: the same code is emitted twice
+
+
+def soundex(token: str) -> str:
+    """American Soundex phonetic key (4 chars: letter + 3 digits).
+
+    Used for phonetic blocking keys in shared/blocking.py -- catches
+    transliteration/typo name variants ("krishna"/"krisna" -> k625,
+    "smith"/"smyth" -> s530) that exact-token blocking misses entirely.
+    Returns "" for tokens with no usable letters (e.g. pure digits); callers
+    should drop those.
+    """
+    t = token.lower()
+    if not t or not t[0].isalpha():
+        return ""
+    first, prev = t[0], _SOUNDEX_DIGITS.get(t[0], "")
+    codes = []
+    for ch in t[1:]:
+        if ch in _SOUNDEX_SKIP:
+            continue
+        if ch in _SOUNDEX_VOWELS:
+            prev = ""
+            continue
+        code = _SOUNDEX_DIGITS.get(ch, "")
+        if code and code != prev:
+            codes.append(code)
+        prev = code
+    return (first + "".join(codes) + "000")[:4]
+
 
 def _clean(text: str) -> str:
     t = text.lower().strip()

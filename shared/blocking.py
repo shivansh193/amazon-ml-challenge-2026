@@ -23,6 +23,10 @@ this is a vectorized pandas pipeline, not a per-row Python loop:
      tokens, and keep only the top max_candidates per Source-1 entity.
   5. Union in a second, separately-capped pass over numeric address tokens
      (PIN codes / building numbers) for DBA/trade-name recall.
+  6. Union in a third, separately-capped pass over Soundex keys of name
+     tokens (shared.text_utils.soundex) for transliteration/typo variants
+     that share no exact token with the true match -- the dominant measured
+     cause of the token-only recall ceiling.
 
 Every approach doing its own matching model on top of this still gets to be
 a genuinely different approach -- the diversity is meant to live in the
@@ -34,7 +38,12 @@ import gc
 import pandas as pd
 import numpy as np
 
-from shared.text_utils import STOPWORD_TOKENS, normalize_address_series, normalize_name_series
+from shared.text_utils import (
+    STOPWORD_TOKENS,
+    normalize_address_series,
+    normalize_name_series,
+    soundex,
+)
 
 DEFAULT_MAX_CANDIDATES = 20
 DEFAULT_MAX_TOKEN_DF = 200
@@ -114,6 +123,28 @@ def _explode_digit_tokens(records: pd.DataFrame) -> pd.DataFrame:
     return tmp
 
 
+def _explode_phonetic_tokens(records: pd.DataFrame) -> pd.DataFrame:
+    """Soundex keys of name tokens, for transliteration/typo variants that
+    share NO exact token with the true match ("krishna"/"krisna") -- the
+    measured dominant cause of the token-only recall ceiling.
+
+    The soundex mapping is computed over UNIQUE tokens and then mapped back,
+    because a per-row Python callable over the full exploded frame (tens of
+    millions of rows) is exactly the slowness the *_series normalization
+    exists to avoid; the vocabulary is orders of magnitude smaller.
+    """
+    tmp = records[["entity_id", "country"]].copy()
+    tmp["token"] = records["name"].str.split()
+    tmp = tmp.explode("token").dropna(subset=["token"])
+    tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
+    tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
+    tmp = tmp[~tmp["token"].str.isdigit()]
+    mapping = {tok: soundex(tok) for tok in tmp["token"].unique()}
+    tmp["token"] = tmp["token"].map(mapping)
+    tmp = tmp[tmp["token"] != ""]
+    return tmp
+
+
 def _capped_join(
     s1_tokens: pd.DataFrame,
     other_tokens: pd.DataFrame,
@@ -169,12 +200,18 @@ def block_candidates(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    use_phonetic: bool = True,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
 
     Every Source-1 id gets an entry (possibly empty). Candidate lists are
     capped at `max_candidates` -- required for scalability and now also
     scored directly (smaller candidate sets rank higher).
+
+    `use_phonetic` adds a third, separately-capped Soundex pass over name
+    tokens -- the recall net for transliteration/typo variants that share no
+    exact token with the true match. Disable it only if the extra explode+join
+    pass does not fit in memory on your machine.
     """
     s1_records = normalize_records(s1)
     other_records = pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True)
@@ -215,11 +252,27 @@ def block_candidates(
         max(max_token_df // 4, 5), max_candidates, max_token_df_ratio,
     )
 
+    phon_matches = None
+    if use_phonetic:
+        # Soundex keys are coarser than raw tokens (many variants collapse to
+        # one key), so document frequencies run higher -- the ratio-scaled
+        # cutoff inside _capped_join is what keeps this from exploding on the
+        # full pool. Same memory discipline as above: build, join, free.
+        phon_matches = _capped_join(
+            _explode_phonetic_tokens(s1_records), _explode_phonetic_tokens(other_records),
+            max_token_df, max_candidates, max_token_df_ratio,
+        )
+        gc.collect()
+
     candidates: dict[str, list[str]] = {eid: [] for eid in s1_records["entity_id"]}
     for eid, group in text_matches.groupby("entity_id_s1")["entity_id_other"]:
         candidates[eid] = list(group)
     for eid, group in digit_matches.groupby("entity_id_s1")["entity_id_other"]:
         merged_ids = list(dict.fromkeys(candidates.get(eid, []) + list(group)))[:max_candidates]
         candidates[eid] = merged_ids
+    if phon_matches is not None:
+        for eid, group in phon_matches.groupby("entity_id_s1")["entity_id_other"]:
+            merged_ids = list(dict.fromkeys(candidates.get(eid, []) + list(group)))[:max_candidates]
+            candidates[eid] = merged_ids
 
     return candidates

@@ -195,6 +195,7 @@ def train_model(
     batch_size: int = 16,
     lr: float = 2e-5,
     seed: int = 42,
+    use_phonetic: bool = True,
 ):
     """Build training pairs from train_ground_truth.tsv, fine-tune a small
     encoder classifier. Returns (model_or_fallback, tokenizer_or_None)."""
@@ -202,14 +203,14 @@ def train_model(
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_model_on(
         s1, s2, s3, gt, model_name, max_negatives_per_entity, max_candidates,
-        max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
+        max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed, use_phonetic,
     )
 
 
 def _train_model_on(
     s1, s2, s3, gt, model_name: str, max_negatives_per_entity: int,
     max_candidates: int, max_token_df: int, max_token_df_ratio: float,
-    epochs: int, batch_size: int, lr: float, seed: int,
+    epochs: int, batch_size: int, lr: float, seed: int, use_phonetic: bool = True,
 ):
     truth = ground_truth_to_dict(gt)
 
@@ -225,6 +226,7 @@ def _train_model_on(
     candidates = block(
         s1, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
 
     pairs, labels = build_pairs_labeled(
@@ -352,6 +354,7 @@ def local_validate(
     epochs: int = 1,
     batch_size: int = 16,
     lr: float = 2e-5,
+    use_phonetic: bool = True,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, fine-tune
     ONLY on the train portion, block+predict on the val portion's source1
@@ -374,11 +377,13 @@ def local_validate(
     model, tokenizer = _train_model_on(
         s1_train, s2, s3, gt_train, model_name, max_negatives_per_entity,
         max_candidates, max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
+        use_phonetic,
     )
 
     candidates = block(
         s1_val, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
 
     candidate_sizes = [len(v) for v in candidates.values()]
@@ -420,10 +425,16 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--learning-rate", type=float, default=2e-5)
     ap.add_argument(
+        "--no-phonetic", action="store_true",
+        help="disable the Soundex blocking pass (recall net for transliterated names)",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
     args = ap.parse_args()
+
+    use_phonetic = not args.no_phonetic
 
     if args.local_validate:
         local_validate(
@@ -434,6 +445,7 @@ def main():
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+            use_phonetic=use_phonetic,
         )
         return
 
@@ -443,6 +455,7 @@ def main():
         max_candidates=args.max_candidates, max_token_df=args.max_token_df,
         max_token_df_ratio=args.max_token_df_ratio,
         epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+        use_phonetic=use_phonetic,
     )
 
     data = load_split(args.dataset_root, args.split)
@@ -452,6 +465,7 @@ def main():
     candidates = block(
         s1, s2, s3, max_candidates=args.max_candidates,
         max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
     matches = predict_matches(
         model, tokenizer, candidates, s1, s2, s3, args.threshold, batch_size=args.batch_size,
