@@ -1,0 +1,24 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# raw dataset (only the team leader has portal access; don't commit large/possibly restricted data)
+dataset/train/*.tsv
+dataset/test/*.tsv
+!dataset/train/.gitkeep
+!dataset/test/.gitkeep
+
+# model artifacts
+*.bin
+*.pt
+*.safetensors
+models/
+
+# generated outputs (keep the folder, not every run's tsv dump)
+output/**/*.tsv
+!output/**/.gitkeep
+
+.ipynb_checkpoints/
+.DS_Store

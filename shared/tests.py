@@ -1,0 +1,56 @@
+"""Dependency-free smoke tests for eval.py / submission.py, so the harness is
+verified before the real dataset arrives. Run with:
+
+    python -m shared.tests
+"""
+import tempfile
+from pathlib import Path
+
+from shared.eval import f_beta_for_entity, macro_f_beta
+from shared.submission import write_matching_results
+
+
+def test_f_beta_for_entity():
+    # perfect match
+    assert f_beta_for_entity({"a", "b"}, {"a", "b"}) == 1.0
+    # correct singleton
+    assert f_beta_for_entity(set(), set()) == 1.0
+    # false positive on a true singleton -> 0
+    assert f_beta_for_entity({"a"}, set()) == 0.0
+    # missed everything -> 0
+    assert f_beta_for_entity(set(), {"a"}) == 0.0
+    # partial: matches the worked example in the problem statement
+    score = f_beta_for_entity({"S2-00047", "S2-00193", "S3-00812"}, {"S2-00047", "S3-00812"})
+    assert abs(score - 0.714) < 0.001, score
+
+
+def test_macro_f_beta():
+    truth = {"s1": {"a"}, "s2": set()}
+    predictions = {"s1": {"a"}, "s2": set()}
+    assert macro_f_beta(predictions, truth) == 1.0
+
+    predictions_bad = {"s1": set(), "s2": {"x"}}
+    assert macro_f_beta(predictions_bad, truth) == 0.0
+
+
+def test_write_matching_results_covers_all_ids_and_dedupes():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "matching_results.tsv"
+        write_matching_results(
+            path,
+            matches={"S1-1": ["S2-1", "S2-1", "S3-1"]},  # dup on purpose
+            all_source1_ids=["S1-1", "S1-2"],  # S1-2 has no predicted matches
+        )
+        text = path.read_text()
+        lines = text.strip().split("\n")
+        assert lines[0] == "source1_entity_id\tmatched_entity_ids"
+        rows = dict(line.split("\t") if "\t" in line else (line, "") for line in lines[1:])
+        assert rows["S1-2"] == ""
+        assert set(rows["S1-1"].split(",")) == {"S2-1", "S3-1"}
+
+
+if __name__ == "__main__":
+    test_f_beta_for_entity()
+    test_macro_f_beta()
+    test_write_matching_results_covers_all_ids_and_dedupes()
+    print("all shared/tests.py checks passed")
