@@ -1,73 +1,402 @@
-"""Approach 4: Fine-tuned pairwise classifier (small LM as cross-encoder).
+"""Approach 4: Fine-tuned pairwise classifier (small encoder as cross-encoder).
 
-Idea: instead of independent embeddings (approach 3), feed BOTH records'
-text into one small model as a single sequence
-("[S1] name | address | country [SEP] [S2] name | address | country") and
-fine-tune it to output match / no-match. Cross-encoders are typically more
-accurate than bi-encoders because the model can directly compare the two
-records token-by-token, at the cost of being slower (must score every
-candidate pair, not just embed once) -- so this depends on a blocking stage
-upstream to keep the candidate set small enough to score.
+Unlike approach 3 (independent embeddings), this approach feeds BOTH
+records' text into one small encoder as a sequence pair and fine-tunes it to
+output match / no-match directly -- a cross-encoder can compare the two
+records token-by-token, which is typically more accurate than a bi-encoder's
+independent embeddings, at the cost of needing a forward pass per candidate
+pair rather than one embedding per record.
 
-Model constraint: MIT/Apache-2.0 license, <=8B params. Good candidates for a
-cross-encoder classifier head:
-  - a small encoder like bert-base / roberta-base / deberta-v3-small (check
-    license per checkpoint) fine-tuned with a binary classification head
-  - a small Apache/MIT-licensed causal LM (<=8B) prompted or lightly
-    fine-tuned (e.g. LoRA) to output match/no-match -- heavier, only worth it
-    if approach 3 embeddings + approach 2 features aren't separating hard
-    cases (typos, transliteration, reordering) well enough
-Verify the exact license + param count before picking a checkpoint.
+Candidate generation reuses shared/blocking.py's vectorized, document-
+frequency-capped pipeline (the same one approaches 1/2 use) -- this
+cross-encoder scores candidates, it does not replace blocking. IMPORTANT
+LIMITATION: shared.blocking's token-overlap approach was measured on the
+real training data at a 29% recall ceiling (71% of non-singleton entities
+have no true match reachable in their candidate set because the records
+share no name tokens -- DBA/trade names, transliteration, heavy rewording).
+This approach inherits that ceiling as-is; fixing blocking recall is
+approach 3's job (embedding nearest-neighbor retrieval), not this file's.
 
-Suggested pipeline:
-  1. Reuse a blocking stage (own, or borrow approach 1/2's candidate
-     generator) to get candidate_pairs.tsv -- this cross-encoder scores
-     candidates, it does not replace blocking.
-  2. Build training examples from train_ground_truth.tsv: positive pairs
-     from ground truth, negative pairs sampled from candidates that aren't
-     true matches (hard negatives ideally: same country / similar name
-     prefix but different entity).
-  3. Fine-tune the classifier on pair_text -> match/no-match.
-  4. At inference, score every candidate pair, threshold by probability
-     (tune on local val split via shared/eval.py, keep in mind F_0.5's 2x
-     precision weighting -- prefer a stricter threshold).
+Model: distilbert-base-uncased (Apache-2.0, ~66M params, well under the 8B
+cap) fine-tuned with transformers.AutoModelForSequenceClassification's
+built-in binary classification head. Swappable via --model-name -- verify
+license + param count of whatever checkpoint you swap in, that constraint is
+a hard submission requirement.
+
+Pipeline:
+  1. block() -> shared.blocking.block_candidates, same as approaches 1/2.
+  2. build_pair_text(record_a, record_b) -> (text_a, text_b), fed to the
+     tokenizer's native two-sequence encoding (tokenizer(text_a, text_b,
+     ...)) rather than a hand-rolled "[SEP]"-joined single string -- the
+     tokenizer already knows how to build the correct [CLS]/[SEP] structure
+     for its own architecture.
+  3. build_pairs_labeled(): positives from train_ground_truth.tsv directly
+     (even if blocking misses them), negatives sampled from that entity's
+     blocked-but-wrong candidates, capped via --max-negatives-per-entity
+     (same shape as approach 2's function of the same name).
+  4. A short, minimal manual PyTorch fine-tuning loop (kept dependency-light
+     rather than pulling in transformers.Trainer) -- a few epochs on the
+     small training-pair set is enough to prove the pipeline is correct; a
+     full-scale fine-tune belongs on a GPU session later.
+  5. predict_matches: score every blocked candidate pair in batches (a
+     forward pass per batch, never per pair), keep those with predicted
+     P(match) >= --threshold.
 
 Run:
     python approaches/04_finetuned_pair_classifier/run.py \
         --dataset-root dataset --output-dir output/04_finetuned_pair_classifier
+
+Tune --threshold (and --max-candidates/--max-token-df/--epochs) against your
+own held-out F_0.5 before spending a submission on it:
+    python approaches/04_finetuned_pair_classifier/run.py --local-validate
 """
 import argparse
+import random
 import sys
 from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from shared.data_loader import load_split  # noqa: E402
+from shared.blocking import (  # noqa: E402
+    DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MAX_TOKEN_DF,
+    DEFAULT_MAX_TOKEN_DF_RATIO,
+    block_candidates,
+    normalize_records,
+    records_lookup,
+)
+from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
+from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
 
+DEFAULT_MODEL_NAME = "distilbert-base-uncased"
+DEFAULT_MAX_LENGTH = 64
 
-def block(s1, s2, s3):
-    """TODO: return dict[s1_entity_id, list[candidate_entity_id]]."""
-    raise NotImplementedError
-
-
-def build_pair_text(record_a: dict, record_b: dict) -> str:
-    """TODO: serialize two records into one input sequence for the model."""
-    raise NotImplementedError
+# re-exported for test_run.py / anyone importing this module's `block`
+block = block_candidates
 
 
-def train_model(train_data_root: str, model_name: str):
-    """TODO: build training pairs, fine-tune, return the trained model + tokenizer."""
-    raise NotImplementedError
+def build_pair_text(record_a: dict, record_b: dict) -> tuple[str, str]:
+    """Serialize two normalized records (dicts with name/address/country, as
+    produced by shared.blocking.records_lookup) into a (text_a, text_b) pair
+    for the tokenizer's native two-sequence encoding."""
+    text_a = f"{record_a['name']} | {record_a['address']} | {record_a['country']}"
+    text_b = f"{record_b['name']} | {record_b['address']} | {record_b['country']}"
+    return text_a, text_b
 
 
-def predict_matches(model, tokenizer, candidates, s1, s2, s3, threshold: float):
-    """TODO: score each candidate pair, keep those above threshold.
+def build_pairs_labeled(
+    candidates: dict[str, list[str]],
+    truth: dict[str, set[str]],
+    s1_records: dict[str, dict],
+    other_records: dict[str, dict],
+    max_negatives_per_entity: int = 5,
+    seed: int = 42,
+):
+    """Build labeled training pairs (same shape as approach 2's function of
+    the same name).
+
+    Positives: every (s1_id, matched_id) in `truth`, regardless of whether
+    blocking would have found it. Negatives: sampled from that entity's
+    blocked candidates that are NOT true matches, capped at
+    `max_negatives_per_entity` with a fixed random seed for reproducibility.
+
+    Returns (pairs, labels) where pairs is a list of (record_a, record_b)
+    dicts and labels is a parallel list of 0/1 ints.
+    """
+    rng = random.Random(seed)
+    pairs: list[tuple[dict, dict]] = []
+    labels: list[int] = []
+
+    for s1_id, matched_ids in truth.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None:
+            continue
+
+        for mid in matched_ids:
+            rec_b = other_records.get(mid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            labels.append(1)
+
+        cand_ids = candidates.get(s1_id, [])
+        negative_pool = [cid for cid in cand_ids if cid not in matched_ids]
+        rng.shuffle(negative_pool)
+        for cid in negative_pool[:max_negatives_per_entity]:
+            rec_b = other_records.get(cid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            labels.append(0)
+
+    return pairs, labels
+
+
+class PairDataset(Dataset):
+    """Tokenizes (record_a, record_b) pairs lazily, one per __getitem__ --
+    the DataLoader's batching (not this class) is what keeps training from
+    turning into a per-row Python loop through the model."""
+
+    def __init__(self, pairs, labels, tokenizer, max_length: int = DEFAULT_MAX_LENGTH):
+        self.pairs = pairs
+        self.labels = labels
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def __getitem__(self, idx):
+        rec_a, rec_b = self.pairs[idx]
+        text_a, text_b = build_pair_text(rec_a, rec_b)
+        enc = self.tokenizer(
+            text_a, text_b, truncation=True, padding="max_length",
+            max_length=self.max_length, return_tensors="pt",
+        )
+        item = {k: v.squeeze(0) for k, v in enc.items()}
+        item["labels"] = torch.tensor(self.labels[idx], dtype=torch.long)
+        return item
+
+
+class _ConstantPairClassifier:
+    """Fallback used when a training set is degenerate (only one label class
+    present -- e.g. an unlucky tiny local-validate split, or a blocking pass
+    that surfaces no negatives). Avoids a hard crash; predicts the observed
+    class's probability for every pair. Mirrors approach 2's
+    _ConstantClassifier fallback of the same purpose."""
+
+    def __init__(self, constant_label: int):
+        self.constant_label = constant_label
+
+    def predict_proba(self, pairs) -> np.ndarray:
+        p = 1.0 if self.constant_label == 1 else 0.0
+        return np.full(len(pairs), p, dtype=np.float32)
+
+
+def _records_for(df) -> dict[str, dict]:
+    return records_lookup(normalize_records(df))
+
+
+def train_model(
+    dataset_root: str,
+    model_name: str = DEFAULT_MODEL_NAME,
+    max_negatives_per_entity: int = 5,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    epochs: int = 3,
+    batch_size: int = 16,
+    lr: float = 2e-5,
+    seed: int = 42,
+):
+    """Build training pairs from train_ground_truth.tsv, fine-tune a small
+    encoder classifier. Returns (model_or_fallback, tokenizer_or_None)."""
+    data = load_split(dataset_root, "train")
+    s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+    return _train_model_on(
+        s1, s2, s3, gt, model_name, max_negatives_per_entity, max_candidates,
+        max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
+    )
+
+
+def _train_model_on(
+    s1, s2, s3, gt, model_name: str, max_negatives_per_entity: int,
+    max_candidates: int, max_token_df: int, max_token_df_ratio: float,
+    epochs: int, batch_size: int, lr: float, seed: int,
+):
+    truth = ground_truth_to_dict(gt)
+
+    s1_records = _records_for(s1)
+    other_records = {**_records_for(s2), **_records_for(s3)}
+
+    # NOTE: candidates here come from shared.blocking's token-overlap
+    # pipeline, which was measured at a 29% recall ceiling on the real
+    # training data -- this cross-encoder only ever sees what blocking
+    # surfaces. build_pairs_labeled() still adds ground-truth positives even
+    # when blocking misses them, so training signal isn't limited by that
+    # ceiling, but *inference* candidates (predict_matches) are.
+    candidates = block(
+        s1, s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+    )
+
+    pairs, labels = build_pairs_labeled(
+        candidates, truth, s1_records, other_records,
+        max_negatives_per_entity=max_negatives_per_entity, seed=seed,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+    if len(set(labels)) < 2:
+        constant_label = labels[0] if labels else 0
+        return _ConstantPairClassifier(constant_label), None
+
+    model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+
+    dataset = PairDataset(pairs, labels, tokenizer)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    model.train()
+    for epoch in range(epochs):
+        total_loss = 0.0
+        for batch in loader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            optimizer.zero_grad()
+            outputs = model(**batch)
+            loss = outputs.loss
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+        avg_loss = total_loss / max(len(loader), 1)
+        print(f"epoch {epoch + 1}/{epochs}  avg loss={avg_loss:.4f}")
+
+    model.eval()
+    return model, tokenizer
+
+
+def score_pairs(
+    model, tokenizer, pairs: list[tuple[dict, dict]],
+    batch_size: int = 32, max_length: int = DEFAULT_MAX_LENGTH,
+) -> np.ndarray:
+    """Score a list of (record_a, record_b) pairs, return P(match) per pair.
+
+    Batches through the model (one forward pass per batch) rather than
+    looping row-by-row -- a cross-encoder must score every candidate pair
+    individually (unlike approach 3's embed-once bi-encoder), so batching
+    here is the main performance lever available.
+    """
+    if not pairs:
+        return np.zeros(0, dtype=np.float32)
+    if tokenizer is None:
+        # degenerate-training fallback (_ConstantPairClassifier)
+        return model.predict_proba(pairs)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+    model.eval()
+
+    probs = []
+    with torch.no_grad():
+        for start in range(0, len(pairs), batch_size):
+            batch_pairs = pairs[start:start + batch_size]
+            texts_a, texts_b = zip(*(build_pair_text(a, b) for a, b in batch_pairs))
+            enc = tokenizer(
+                list(texts_a), list(texts_b), truncation=True, padding=True,
+                max_length=max_length, return_tensors="pt",
+            )
+            enc = {k: v.to(device) for k, v in enc.items()}
+            logits = model(**enc).logits
+            batch_probs = torch.softmax(logits, dim=-1)[:, 1].cpu().numpy()
+            probs.append(batch_probs)
+    return np.concatenate(probs)
+
+
+def predict_matches(
+    model, tokenizer, candidates: dict[str, list[str]], s1, s2, s3,
+    threshold: float, batch_size: int = 32,
+) -> dict[str, list[str]]:
+    """Score every blocked candidate pair, keep those with predicted
+    probability >= threshold as matches.
 
     Return dict[s1_entity_id, list[matched_entity_id]].
     """
-    raise NotImplementedError
+    s1_records = _records_for(s1)
+    other_records = {**_records_for(s2), **_records_for(s3)}
+
+    matches: dict[str, list[str]] = {}
+    for s1_id, cand_ids in candidates.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None or not cand_ids:
+            continue
+
+        pairs = []
+        valid_cand_ids = []
+        for cid in cand_ids:
+            rec_b = other_records.get(cid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            valid_cand_ids.append(cid)
+
+        if not pairs:
+            continue
+
+        probs = score_pairs(model, tokenizer, pairs, batch_size=batch_size)
+        kept = [cid for cid, p in zip(valid_cand_ids, probs) if p >= threshold]
+        if kept:
+            matches[s1_id] = kept
+
+    return matches
+
+
+def local_validate(
+    dataset_root: str,
+    thresholds: list[float],
+    val_fraction: float = 0.2,
+    seed: int = 42,
+    model_name: str = DEFAULT_MODEL_NAME,
+    max_negatives_per_entity: int = 5,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    max_token_df: int = DEFAULT_MAX_TOKEN_DF,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    epochs: int = 1,
+    batch_size: int = 16,
+    lr: float = 2e-5,
+):
+    """Split train_ground_truth.tsv's source1 ids into train/val, fine-tune
+    ONLY on the train portion, block+predict on the val portion's source1
+    entities, and for each threshold in the sweep print the macro F_0.5 plus
+    the blocking recall ceiling (inherited from shared.blocking, not fixed
+    by this approach -- see the module docstring)."""
+    data = load_split(dataset_root, "train")
+    s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+
+    train_ids, val_ids = train_val_split(gt, val_fraction=val_fraction, seed=seed)
+    train_ids, val_ids = set(train_ids), set(val_ids)
+
+    gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
+    s1_train = s1[s1["entity_id"].isin(train_ids)]
+    s1_val = s1[s1["entity_id"].isin(val_ids)]
+
+    truth_all = ground_truth_to_dict(gt)
+    truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
+
+    model, tokenizer = _train_model_on(
+        s1_train, s2, s3, gt_train, model_name, max_negatives_per_entity,
+        max_candidates, max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
+    )
+
+    candidates = block(
+        s1_val, s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+    )
+
+    candidate_sizes = [len(v) for v in candidates.values()]
+    avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
+    reachable = sum(
+        1 for s1_id, matched in truth_val.items()
+        if not matched or matched & set(candidates.get(s1_id, []))
+    )
+    print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
+    print("  (inherited from shared.blocking's token-overlap pipeline -- measured ~29% on the")
+    print("   real training data; this approach scores blocked candidates, it does not fix blocking)")
+    print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
+
+    for threshold in thresholds:
+        matches = predict_matches(model, tokenizer, candidates, s1_val, s2, s3, threshold, batch_size=batch_size)
+        predictions = {sid: set(v) for sid, v in matches.items()}
+        score = macro_f_beta(predictions, truth_val)
+        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
 
 
 def main():
@@ -75,22 +404,66 @@ def main():
     ap.add_argument("--dataset-root", default="dataset")
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/04_finetuned_pair_classifier")
-    ap.add_argument("--model-name", default="microsoft/deberta-v3-small")
+    ap.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
     ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--max-negatives-per-entity", type=int, default=5,
+        help="cap on sampled negative candidates per source1 entity during training",
+    )
+    ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
+    ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
+    ap.add_argument(
+        "--max-token-df-ratio", type=float, default=DEFAULT_MAX_TOKEN_DF_RATIO,
+        help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
+    )
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--learning-rate", type=float, default=2e-5)
+    ap.add_argument(
+        "--local-validate", action="store_true",
+        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
+    )
     args = ap.parse_args()
 
-    model, tokenizer = train_model(args.dataset_root, args.model_name)
+    if args.local_validate:
+        local_validate(
+            args.dataset_root,
+            thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            model_name=args.model_name,
+            max_negatives_per_entity=args.max_negatives_per_entity,
+            max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio,
+            epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+        )
+        return
+
+    model, tokenizer = train_model(
+        args.dataset_root, model_name=args.model_name,
+        max_negatives_per_entity=args.max_negatives_per_entity,
+        max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+        max_token_df_ratio=args.max_token_df_ratio,
+        epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+    )
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(s1, s2, s3)
-    matches = predict_matches(model, tokenizer, candidates, s1, s2, s3, args.threshold)
+    candidates = block(
+        s1, s2, s3, max_candidates=args.max_candidates,
+        max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+    )
+    matches = predict_matches(
+        model, tokenizer, candidates, s1, s2, s3, args.threshold, batch_size=args.batch_size,
+    )
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
     write_matching_results(out_dir / "matching_results.tsv", matches, all_s1_ids)
+
+    n_matched = sum(1 for v in matches.values() if v)
+    print(f"{n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match")
+    print(f"Wrote {out_dir / 'matching_results.tsv'} and {out_dir / 'candidate_pairs.tsv'}")
 
 
 if __name__ == "__main__":
