@@ -37,6 +37,8 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from xgboost import XGBClassifier
 
+import joblib
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -230,6 +232,39 @@ class _ConstantClassifier:
         return np.column_stack([np.full(n, 1 - p), np.full(n, p)])
 
 
+_MODEL_VERSION = 1
+
+
+def save_model(path: str | Path, clf, featurizer: "Featurizer") -> None:
+    """Persist a trained (clf, featurizer) so you can skip the (expensive)
+    training pass on subsequent submissions -- train once, reuse. Includes the
+    fitted TF-IDF vectorizers (the Featurizer's only learned state) and the
+    feature-order contract, version-tagged so a stale save isn't silently
+    misread as a different feature layout.
+    """
+    joblib.dump(
+        {"version": _MODEL_VERSION, "feature_names": FEATURE_NAMES,
+         "clf": clf, "featurizer": featurizer},
+        path,
+    )
+
+
+def load_model(path: str | Path):
+    """Inverse of save_model() -> (clf, featurizer)."""
+    data = joblib.load(path)
+    if data.get("version") != _MODEL_VERSION:
+        raise ValueError(
+            f"{path}: model version {data.get('version')} != current {_MODEL_VERSION} "
+            "(retrain, the feature layout may have changed)."
+        )
+    if data.get("feature_names") != FEATURE_NAMES:
+        raise ValueError(
+            f"{path}: saved feature order {data.get('feature_names')} != current "
+            "{FEATURE_NAMES} (the classifier's columns would be misaligned)."
+        )
+    return data["clf"], data["featurizer"]
+
+
 def train_classifier(
     dataset_root: str,
     max_negatives_per_entity: int = 5,
@@ -401,14 +436,8 @@ def main():
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
     ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument(
-        "--local-validate", action="store_true",
-        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
-    )
-    ap.add_argument(
-        "--max-negatives-per-entity", type=int, default=5,
-        help="cap on sampled negative candidates per source1 entity during training",
-    )
+    ap.add_argument("--max-negatives-per-entity", type=int, default=5,
+        help="cap on sampled negative candidates per source1 entity during training")
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
     ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
     ap.add_argument(
@@ -420,9 +449,21 @@ def main():
         help="disable the Soundex blocking pass (recall net for transliterated names)",
     )
     ap.add_argument(
+        "--save-model", default=None,
+        help="path to joblib-dump the trained (clf, featurizer) so later runs skip training",
+    )
+    ap.add_argument(
+        "--load-model", default=None,
+        help="skip training and load a previously --save-model'd joblib file",
+    )
+    ap.add_argument(
         "--extra-candidates", nargs="*", default=None,
         help="union one or more external candidate_pairs.tsv files (e.g. from "
         "approach 03's embedding retrieval) into this approach's blocked candidates",
+    )
+    ap.add_argument(
+        "--local-validate", action="store_true",
+        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
     args = ap.parse_args()
 
@@ -439,12 +480,17 @@ def main():
         )
         return
 
-    clf, featurizer = train_classifier(
-        args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
-        max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-        max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
-        extra_candidates=args.extra_candidates,
-    )
+    if args.load_model:
+        clf, featurizer = load_model(args.load_model)
+    else:
+        clf, featurizer = train_classifier(
+            args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
+            max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
+            extra_candidates=args.extra_candidates,
+        )
+        if args.save_model:
+            save_model(args.save_model, clf, featurizer)
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]

@@ -60,6 +60,9 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+import joblib
+import json
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -179,6 +182,51 @@ class _ConstantPairClassifier:
     def predict_proba(self, pairs) -> np.ndarray:
         p = 1.0 if self.constant_label == 1 else 0.0
         return np.full(len(pairs), p, dtype=np.float32)
+
+
+_MODEL_VERSION = 1
+_TRANSFORMER_META = "meta.json"
+_CONSTANT_PKL = "constant.joblib"
+
+
+def save_model(save_dir: str | Path, model, tokenizer) -> None:
+    """Persist a trained cross-encoder (or the degenerate constant fallback) so
+    you can skip the expensive fine-tune on later submissions.
+
+    Transformer path: model.save_pretrained + tokenizer.save_pretrained (+ a tiny
+    meta.json so load_model knows to reload it as a transformer).
+    Constant-fallback path (tokenizer is None): joblib the constant label.
+    """
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    if tokenizer is None:
+        joblib.dump({"kind": "constant", "constant_label": model.constant_label,
+                     "version": _MODEL_VERSION}, save_dir / _CONSTANT_PKL)
+        return
+    model.save_pretrained(save_dir)
+    tokenizer.save_pretrained(save_dir)
+    (save_dir / _TRANSFORMER_META).write_text(json.dumps({"kind": "transformer", "version": _MODEL_VERSION}))
+
+
+def load_model(load_dir: str | Path):
+    """Inverse of save_model() -> (model_or_fallback, tokenizer_or_None)."""
+    load_dir = Path(load_dir)
+    meta_path = load_dir / _TRANSFORMER_META
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text())
+        if meta.get("version") != _MODEL_VERSION:
+            raise ValueError(f"{load_dir}: model version {meta.get('version')} != current {_MODEL_VERSION}")
+        model = AutoModelForSequenceClassification.from_pretrained(load_dir)
+        tokenizer = AutoTokenizer.from_pretrained(load_dir)
+        return model, tokenizer
+    const_path = load_dir / _CONSTANT_PKL
+    if const_path.exists():
+        data = joblib.load(const_path)
+        if data.get("version") != _MODEL_VERSION:
+            raise ValueError(f"{load_dir}: model version {data.get('version')} != current {_MODEL_VERSION}")
+        return _ConstantPairClassifier(data["constant_label"]), None
+    raise FileNotFoundError(f"{load_dir}: no saved model found "
+                            f"(expected {meta_path.name} or {const_path.name})")
 
 
 def _records_for(df) -> dict[str, dict]:
@@ -436,6 +484,15 @@ def main():
         help="disable the Soundex blocking pass (recall net for transliterated names)",
     )
     ap.add_argument(
+        "--save-model", default=None,
+        help="directory to save_pretrained the fine-tuned cross-encoder so later "
+        "runs skip the expensive fine-tune",
+    )
+    ap.add_argument(
+        "--load-model", default=None,
+        help="skip training and load a previously --save-model'd directory",
+    )
+    ap.add_argument(
         "--extra-candidates", nargs="*", default=None,
         help="union one or more external candidate_pairs.tsv files (e.g. from "
         "approach 03's embedding retrieval) into this approach's blocked candidates",
@@ -461,14 +518,19 @@ def main():
         )
         return
 
-    model, tokenizer = train_model(
-        args.dataset_root, model_name=args.model_name,
-        max_negatives_per_entity=args.max_negatives_per_entity,
-        max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-        max_token_df_ratio=args.max_token_df_ratio,
-        epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
-        use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
-    )
+    if args.load_model:
+        model, tokenizer = load_model(args.load_model)
+    else:
+        model, tokenizer = train_model(
+            args.dataset_root, model_name=args.model_name,
+            max_negatives_per_entity=args.max_negatives_per_entity,
+            max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio,
+            epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+            use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
+        )
+        if args.save_model:
+            save_model(args.save_model, model, tokenizer)
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
