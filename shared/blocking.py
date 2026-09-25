@@ -29,6 +29,8 @@ a genuinely different approach -- the diversity is meant to live in the
 matching model (rule-based threshold vs. trained classifier vs. embeddings
 vs. cross-encoder), not in re-deriving the same blocking primitive four ways.
 """
+import gc
+
 import pandas as pd
 import numpy as np
 
@@ -195,6 +197,16 @@ def block_candidates(
     text_matches = _capped_join(
         s1_text_tokens, other_text_tokens, max_token_df, max_candidates, max_token_df_ratio,
     )
+    # Free these before building the (separately large) digit-token frames --
+    # on a memory-constrained machine, letting a ~10M-row-derived exploded
+    # frame sit alive while building another one on top of it is how a join
+    # that works fine in isolation turns into an OS-level OOM kill. Measured:
+    # this was the actual cause of a crash on a 15.7GB machine, not digit
+    # token volume itself (which is unchanged from before this file's
+    # text-token join existed).
+    del s1_text_tokens, other_text_tokens
+    gc.collect()
+
     # DBA/trade-name recall net: shared PIN/building number even when NEITHER
     # name nor address words overlap at all. Capped separately (smaller
     # max_token_df -- a shared digit token is a stronger, rarer signal).
