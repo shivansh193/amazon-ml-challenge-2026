@@ -56,29 +56,65 @@ def score_pair(record_a: dict, record_b: dict) -> float:
     return NAME_WEIGHT * name_sim + NAME_SET_WEIGHT * name_set_sim + ADDRESS_WEIGHT * addr_sim
 
 
-def score_and_match(candidates, s1, s2, s3, threshold: float) -> dict[str, list[str]]:
-    """Score every (s1, candidate) pair, keep those above `threshold` and
-    with matching country. Return dict[s1_entity_id, list[matched_entity_id]].
-    """
-    s1_by_id = records_lookup(normalize_records(s1))
-    other_by_id = records_lookup(pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True))
+def score_candidates(candidates, s1, s2, s3) -> dict[str, list[tuple[str, float]]]:
+    """Score every (s1, candidate) pair ONCE, independent of any threshold.
 
-    matches: dict[str, list[str]] = {}
+    Only normalizes/looks up records for entities actually referenced by
+    `candidates` (both sides), not the full Source-2/3 pool -- the candidate
+    set is a small, capped fraction of a multi-million-row pool, so this
+    avoids re-running the regex-heavy normalization over rows nothing will
+    ever look at. Callers sweeping multiple thresholds should call this once
+    and reuse the result via apply_threshold(), not call score_and_match()
+    in a loop (that would redo this work per threshold).
+
+    Return dict[s1_entity_id, list[(candidate_entity_id, score)]].
+    """
+    s1_ids = set(candidates.keys())
+    referenced_ids = {cid for ids in candidates.values() for cid in ids}
+
+    s1_subset = s1[s1["entity_id"].isin(s1_ids)]
+    other_subset = pd.concat(
+        [s2[s2["entity_id"].isin(referenced_ids)], s3[s3["entity_id"].isin(referenced_ids)]],
+        ignore_index=True,
+    )
+
+    s1_by_id = records_lookup(normalize_records(s1_subset))
+    other_by_id = records_lookup(normalize_records(other_subset))
+
+    scored: dict[str, list[tuple[str, float]]] = {}
     for s1_id, cand_ids in candidates.items():
         if not cand_ids:
             continue
-        rec_a = s1_by_id[s1_id]
-        kept = []
+        rec_a = s1_by_id.get(s1_id)
+        if rec_a is None:
+            continue
+        pair_scores = []
         for cand_id in cand_ids:
             rec_b = other_by_id.get(cand_id)
             if rec_b is None or rec_b["country"] != rec_a["country"]:
                 continue
-            if score_pair(rec_a, rec_b) >= threshold:
-                kept.append(cand_id)
+            pair_scores.append((cand_id, score_pair(rec_a, rec_b)))
+        if pair_scores:
+            scored[s1_id] = pair_scores
+
+    return scored
+
+
+def apply_threshold(scored: dict[str, list[tuple[str, float]]], threshold: float) -> dict[str, list[str]]:
+    """Cheap filter over a score_candidates() result -- no re-scoring."""
+    matches: dict[str, list[str]] = {}
+    for s1_id, pair_scores in scored.items():
+        kept = [cid for cid, score in pair_scores if score >= threshold]
         if kept:
             matches[s1_id] = kept
-
     return matches
+
+
+def score_and_match(candidates, s1, s2, s3, threshold: float) -> dict[str, list[str]]:
+    """Single-threshold convenience wrapper. Sweeping multiple thresholds?
+    Call score_candidates() once and apply_threshold() per threshold instead.
+    """
+    return apply_threshold(score_candidates(candidates, s1, s2, s3), threshold)
 
 
 def local_validate(
@@ -110,8 +146,9 @@ def local_validate(
     print(f"Blocking recall ceiling: {reachable}/{len(truth)} entities have all/no matches reachable")
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
+    scored = score_candidates(candidates, s1_val, s2, s3)
     for threshold in thresholds:
-        matches = score_and_match(candidates, s1_val, s2, s3, threshold)
+        matches = apply_threshold(scored, threshold)
         predictions = {sid: set(v) for sid, v in matches.items()}
         score = macro_f_beta(predictions, truth)
         print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
