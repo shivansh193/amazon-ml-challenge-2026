@@ -1,72 +1,399 @@
 """Approach 2: Classical ML classifier on engineered similarity features.
 
-Idea: blocking produces candidate pairs, then a binary classifier
-(match / no-match) trained on hand-engineered similarity features decides
-which candidates to keep. This is the "textbook" entity-resolution approach
-and usually a strong, fast-to-iterate baseline.
+Blocking is structurally the same recall-favoring idea as approach 1 (an
+inverted index on normalized-name tokens gated by exact country match, plus a
+digit-token index over PIN/building numbers for DBA/trade-name recall) -- the
+diversity between approaches is meant to live in the *matching model*, not
+necessarily the blocking.
 
-Suggested pipeline:
-  1. block(): same idea as approach 1 (token/n-gram overlap on normalized
-     name + country), can start from a shared blocking util if one gets
-     extracted later -- for now build your own, tuned for recall (this
-     approach's blocking sets your own ceiling, keep it generous).
-  2. Build training pairs from train_ground_truth.tsv:
-       - positives: (s1_id, matched_id) from ground truth
-       - negatives: sample non-matching candidates from your own blocking
-         output for each s1_id (hard negatives: other same-country / same
-         first-token candidates that aren't true matches)
-  3. Feature engineering per pair (see FEATURES below).
-  4. Train a gradient-boosted classifier (xgboost/lightgbm) or
-     RandomForest/LogisticRegression on features -> match probability.
-  5. Pick a probability threshold via your local F_0.5 val score (see
-     shared/eval.py), then keep the highest-confidence match(es) per s1_id
-     above threshold for matching_results.tsv.
-
-FEATURES (starting set, extend freely):
-  - name: Jaccard on token sets, Levenshtein ratio, token_sort_ratio,
-    TF-IDF cosine similarity (fit a shared vectorizer over all names)
-  - address: Jaccard on token sets, token_sort_ratio, shared postal/PIN
-    code (exact bool), shared city/locality token overlap
-  - country: exact match (bool)
-  - length features: abs difference in name length, address length
+The matching model here is a trained gradient-boosted classifier
+(xgboost.XGBClassifier), not a hand-tuned threshold: every blocked candidate
+pair gets a fixed-order feature vector (rapidfuzz string similarities, token
+Jaccard overlaps, a digit-token overlap flag, exact country match, length
+diffs, and TF-IDF char n-gram cosine similarities for both name and address),
+and the classifier learns to separate true matches from blocking noise using
+train_ground_truth.tsv as supervision. A pair is kept as a match if the
+classifier's predicted probability clears --threshold.
 
 Run:
     python approaches/02_ml_classifier_features/run.py \
         --dataset-root dataset --output-dir output/02_ml_classifier_features
+
+Sweep thresholds against a held-out split of train/ once the real dataset
+lands (see local_validate() below):
+    python approaches/02_ml_classifier_features/run.py --local-validate
 """
 import argparse
+import random
 import sys
+from collections import defaultdict
 from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from rapidfuzz import fuzz
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from xgboost import XGBClassifier
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from shared.data_loader import load_split  # noqa: E402
+from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
+from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
+from shared.text_utils import normalize_address, normalize_name, tokenize  # noqa: E402
+
+FEATURE_NAMES = [
+    "name_token_sort_ratio",
+    "name_token_set_ratio",
+    "name_ratio",
+    "name_jaccard",
+    "address_jaccard",
+    "address_token_set_ratio",
+    "digit_overlap",
+    "country_match",
+    "name_len_diff",
+    "address_len_diff",
+    "name_tfidf_cosine",
+    "address_tfidf_cosine",
+]
+
+
+def _digit_tokens(address: str) -> list[str]:
+    """Numeric tokens (PIN codes, building/house numbers) length >= 4 --
+    strong signal when present, absent when the address lacks them."""
+    return [tok for tok in address.split() if tok.isdigit() and len(tok) >= 4]
+
+
+def _normalize_record(row) -> dict:
+    norm_name = normalize_name(row.business_name)
+    norm_addr = normalize_address(row.business_address)
+    return {
+        "entity_id": row.entity_id,
+        "name": norm_name,
+        "address": norm_addr,
+        "country": row.country.strip().lower(),
+        "name_tokens": set(tokenize(norm_name)),
+        "address_tokens": set(tokenize(norm_addr)),
+        "digit_tokens": set(_digit_tokens(norm_addr)),
+    }
+
+
+def _records_by_id(df) -> dict[str, dict]:
+    return {row.entity_id: _normalize_record(row) for row in df.itertuples(index=False)}
+
+
+def _build_indexes(records: dict[str, dict]):
+    """Return (name_token_index, address_digit_index) built from normalized
+    records: token -> set(entity_id)."""
+    name_index: dict[str, set] = defaultdict(set)
+    addr_index: dict[str, set] = defaultdict(set)
+    for eid, rec in records.items():
+        for tok in rec["name_tokens"]:
+            name_index[tok].add(eid)
+        for tok in rec["digit_tokens"]:
+            addr_index[tok].add(eid)
+    return name_index, addr_index
 
 
 def block(s1, s2, s3):
-    """TODO: return dict[s1_entity_id, list[candidate_entity_id]]."""
-    raise NotImplementedError
+    """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
+
+    Recall-favoring: inverted index on normalized-name tokens gated by exact
+    country match, unioned with a digit-token (PIN/building number) index
+    that ignores country/name overlap entirely to catch DBA/trade-name cases.
+    """
+    records2 = _records_by_id(s2)
+    records3 = _records_by_id(s3)
+    name_idx2, addr_idx2 = _build_indexes(records2)
+    name_idx3, addr_idx3 = _build_indexes(records3)
+
+    candidates: dict[str, list[str]] = {}
+    for row in s1.itertuples(index=False):
+        rec_a = _normalize_record(row)
+        found: set[str] = set()
+        for tok in rec_a["name_tokens"]:
+            for cid in name_idx2.get(tok, ()):
+                if records2[cid]["country"] == rec_a["country"]:
+                    found.add(cid)
+            for cid in name_idx3.get(tok, ()):
+                if records3[cid]["country"] == rec_a["country"]:
+                    found.add(cid)
+        for tok in rec_a["digit_tokens"]:
+            found.update(addr_idx2.get(tok, ()))
+            found.update(addr_idx3.get(tok, ()))
+
+        candidates[row.entity_id] = sorted(found)
+
+    return candidates
 
 
-def build_features(pairs, s1, s2, s3):
-    """TODO: pairs -> feature matrix (numpy/pandas)."""
-    raise NotImplementedError
+class Featurizer:
+    """Fits TF-IDF (char n-gram) vectorizers over a text corpus, then turns
+    (record_a, record_b) pairs into a fixed-order feature vector.
+
+    Fit once on the available corpus (train's combined source1+source2+
+    source3 text) and reuse the fitted vectorizers for inference -- never
+    refit on test.
+    """
+
+    def __init__(self):
+        self.name_vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
+        self.address_vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
+        self._fitted = False
+
+    def fit(self, records: list[dict]):
+        names = [r["name"] for r in records] or [""]
+        addresses = [r["address"] for r in records] or [""]
+        self.name_vectorizer.fit(names)
+        self.address_vectorizer.fit(addresses)
+        self._fitted = True
+        return self
+
+    def _tfidf_cosine(self, vectorizer, text_a: str, text_b: str) -> float:
+        vecs = vectorizer.transform([text_a, text_b])
+        if vecs.nnz == 0:
+            return 0.0
+        sim = cosine_similarity(vecs[0], vecs[1])
+        return float(sim[0, 0])
+
+    def featurize_pair(self, record_a: dict, record_b: dict) -> list[float]:
+        name_a, name_b = record_a["name"], record_b["name"]
+        addr_a, addr_b = record_a["address"], record_b["address"]
+
+        name_tokens_a, name_tokens_b = record_a["name_tokens"], record_b["name_tokens"]
+        addr_tokens_a, addr_tokens_b = record_a["address_tokens"], record_b["address_tokens"]
+
+        name_union = name_tokens_a | name_tokens_b
+        name_jaccard = len(name_tokens_a & name_tokens_b) / len(name_union) if name_union else 1.0
+
+        addr_union = addr_tokens_a | addr_tokens_b
+        address_jaccard = len(addr_tokens_a & addr_tokens_b) / len(addr_union) if addr_union else 1.0
+
+        digit_overlap = 1.0 if (record_a["digit_tokens"] & record_b["digit_tokens"]) else 0.0
+        country_match = 1.0 if record_a["country"] == record_b["country"] else 0.0
+
+        max_name_len = max(len(name_a), len(name_b), 1)
+        name_len_diff = abs(len(name_a) - len(name_b)) / max_name_len
+        max_addr_len = max(len(addr_a), len(addr_b), 1)
+        address_len_diff = abs(len(addr_a) - len(addr_b)) / max_addr_len
+
+        return [
+            fuzz.token_sort_ratio(name_a, name_b) / 100,
+            fuzz.token_set_ratio(name_a, name_b) / 100,
+            fuzz.ratio(name_a, name_b) / 100,
+            name_jaccard,
+            address_jaccard,
+            fuzz.token_set_ratio(addr_a, addr_b) / 100,
+            digit_overlap,
+            country_match,
+            name_len_diff,
+            address_len_diff,
+            self._tfidf_cosine(self.name_vectorizer, name_a, name_b),
+            self._tfidf_cosine(self.address_vectorizer, addr_a, addr_b),
+        ]
+
+    def build_features(self, pairs: list[tuple[dict, dict]]) -> np.ndarray:
+        if not pairs:
+            return np.zeros((0, len(FEATURE_NAMES)))
+        return np.array([self.featurize_pair(a, b) for a, b in pairs])
 
 
-def train_classifier(train_data_root: str):
-    """TODO: build training pairs from train_ground_truth.tsv, engineer
-    features, fit and return a trained classifier."""
-    raise NotImplementedError
+def build_pairs_labeled(
+    candidates: dict[str, list[str]],
+    truth: dict[str, set[str]],
+    s1_records: dict[str, dict],
+    other_records: dict[str, dict],
+    max_negatives_per_entity: int = 5,
+    seed: int = 42,
+):
+    """Build labeled training pairs.
+
+    Positives: every (s1_id, matched_id) in `truth`, regardless of whether
+    blocking would have found it -- train on the true relationship, not just
+    blocking's output. Negatives: sampled from that entity's blocked
+    candidates that are NOT true matches, capped at `max_negatives_per_entity`
+    with a fixed random seed for reproducibility.
+
+    Returns (pairs, labels) where pairs is a list of (record_a, record_b)
+    dicts and labels is a parallel list of 0/1 ints.
+    """
+    rng = random.Random(seed)
+    pairs: list[tuple[dict, dict]] = []
+    labels: list[int] = []
+
+    for s1_id, matched_ids in truth.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None:
+            continue
+
+        for mid in matched_ids:
+            rec_b = other_records.get(mid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            labels.append(1)
+
+        cand_ids = candidates.get(s1_id, [])
+        negative_pool = [cid for cid in cand_ids if cid not in matched_ids]
+        rng.shuffle(negative_pool)
+        for cid in negative_pool[:max_negatives_per_entity]:
+            rec_b = other_records.get(cid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            labels.append(0)
+
+    return pairs, labels
 
 
-def predict_matches(clf, candidates, s1, s2, s3, threshold: float):
-    """TODO: score candidates with clf, keep those above threshold.
+class _ConstantClassifier:
+    """Fallback used when a training set is degenerate (only one label class
+    present -- e.g. an unlucky tiny local-validate split, or a blocking pass
+    that surfaces no negatives). Avoids a hard crash; just predicts the
+    observed class's probability for everything."""
+
+    def __init__(self, constant_label: int):
+        self.constant_label = constant_label
+
+    def predict_proba(self, X):
+        n = len(X)
+        p = 1.0 if self.constant_label == 1 else 0.0
+        return np.column_stack([np.full(n, 1 - p), np.full(n, p)])
+
+
+def train_classifier(
+    dataset_root: str,
+    max_negatives_per_entity: int = 5,
+    seed: int = 42,
+):
+    """Build training pairs from train_ground_truth.tsv, engineer features,
+    fit an XGBClassifier. Returns (clf, featurizer)."""
+    data = load_split(dataset_root, "train")
+    s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+    return _train_classifier_on(s1, s2, s3, gt, max_negatives_per_entity, seed)
+
+
+def _train_classifier_on(s1, s2, s3, gt, max_negatives_per_entity: int, seed: int):
+    truth = ground_truth_to_dict(gt)
+
+    s1_records = _records_by_id(s1)
+    s2_records = _records_by_id(s2)
+    s3_records = _records_by_id(s3)
+    other_records = {**s2_records, **s3_records}
+
+    candidates = block(s1, s2, s3)
+
+    featurizer = Featurizer()
+    all_records = list(s1_records.values()) + list(other_records.values())
+    featurizer.fit(all_records)
+
+    pairs, labels = build_pairs_labeled(
+        candidates, truth, s1_records, other_records,
+        max_negatives_per_entity=max_negatives_per_entity, seed=seed,
+    )
+
+    X = featurizer.build_features(pairs)
+    y = np.array(labels)
+
+    if len(set(labels)) < 2:
+        # degenerate edge case (e.g. an unlucky tiny split, or blocking
+        # surfaced no negatives for any entity) -- xgboost requires both
+        # classes present, so fall back rather than crash.
+        constant_label = labels[0] if labels else 0
+        return _ConstantClassifier(constant_label), featurizer
+
+    clf = XGBClassifier(
+        n_estimators=200, max_depth=4, learning_rate=0.1,
+        eval_metric="logloss", random_state=seed,
+    )
+    clf.fit(X, y)
+
+    return clf, featurizer
+
+
+def predict_matches(clf, featurizer: Featurizer, candidates, s1, s2, s3, threshold: float):
+    """Score every blocked candidate pair with the trained classifier, keep
+    those with predicted probability >= threshold as matches.
 
     Return dict[s1_entity_id, list[matched_entity_id]].
     """
-    raise NotImplementedError
+    s1_records = _records_by_id(s1)
+    other_records = {**_records_by_id(s2), **_records_by_id(s3)}
+
+    matches: dict[str, list[str]] = {}
+    for s1_id, cand_ids in candidates.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None or not cand_ids:
+            continue
+
+        pairs = []
+        valid_cand_ids = []
+        for cid in cand_ids:
+            rec_b = other_records.get(cid)
+            if rec_b is None:
+                continue
+            pairs.append((rec_a, rec_b))
+            valid_cand_ids.append(cid)
+
+        if not pairs:
+            continue
+
+        X = featurizer.build_features(pairs)
+        probs = clf.predict_proba(X)[:, 1]
+
+        kept = [cid for cid, p in zip(valid_cand_ids, probs) if p >= threshold]
+        if kept:
+            matches[s1_id] = kept
+
+    return matches
+
+
+def local_validate(
+    dataset_root: str,
+    thresholds: list[float],
+    val_fraction: float = 0.2,
+    seed: int = 42,
+    max_negatives_per_entity: int = 5,
+):
+    """Split train_ground_truth.tsv's source1 ids into train/val, train the
+    classifier ONLY on the train portion, block+predict on the val portion's
+    source1 entities, and for each threshold in the sweep print the macro
+    F_0.5 plus the blocking recall ceiling.
+    """
+    data = load_split(dataset_root, "train")
+    s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+
+    train_ids, val_ids = train_val_split(gt, val_fraction=val_fraction, seed=seed)
+    train_ids, val_ids = set(train_ids), set(val_ids)
+
+    gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
+    s1_train = s1[s1["entity_id"].isin(train_ids)]
+    s1_val = s1[s1["entity_id"].isin(val_ids)]
+
+    truth_all = ground_truth_to_dict(gt)
+    truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
+
+    clf, featurizer = _train_classifier_on(
+        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
+    )
+
+    candidates = block(s1_val, s2, s3)
+
+    # recall ceiling: how many val entities have all-or-no true matches
+    # reachable within their blocked candidates
+    reachable = sum(
+        1 for s1_id, matched in truth_val.items()
+        if not matched or matched & set(candidates.get(s1_id, []))
+    )
+    print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
+
+    for threshold in thresholds:
+        matches = predict_matches(clf, featurizer, candidates, s1_val, s2, s3, threshold)
+        predictions = {sid: set(v) for sid, v in matches.items()}
+        score = macro_f_beta(predictions, truth_val)
+        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
 
 
 def main():
@@ -75,20 +402,42 @@ def main():
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
     ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--local-validate", action="store_true",
+        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
+    )
+    ap.add_argument(
+        "--max-negatives-per-entity", type=int, default=5,
+        help="cap on sampled negative candidates per source1 entity during training",
+    )
     args = ap.parse_args()
 
-    clf = train_classifier(args.dataset_root)
+    if args.local_validate:
+        local_validate(
+            args.dataset_root,
+            thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            max_negatives_per_entity=args.max_negatives_per_entity,
+        )
+        return
+
+    clf, featurizer = train_classifier(
+        args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
+    )
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
     all_s1_ids = list(s1["entity_id"])
 
     candidates = block(s1, s2, s3)
-    matches = predict_matches(clf, candidates, s1, s2, s3, args.threshold)
+    matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
     write_matching_results(out_dir / "matching_results.tsv", matches, all_s1_ids)
+
+    n_matched = sum(1 for v in matches.values() if v)
+    print(f"{n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match")
+    print(f"Wrote {out_dir / 'matching_results.tsv'} and {out_dir / 'candidate_pairs.tsv'}")
 
 
 if __name__ == "__main__":
