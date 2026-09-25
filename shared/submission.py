@@ -7,6 +7,24 @@ from pathlib import Path
 import pandas as pd
 
 
+def read_id_map(path: str | Path) -> dict[str, list[str]]:
+    """Read a matching_results.tsv / candidate_pairs.tsv written by write_id_map
+    (columns: source1_entity_id, <any list column>) into dict[s1_id, list[ids]].
+
+    The list column name is whatever write_id_map used (matched_entity_ids or
+    candidate_entity_ids) -- this reader is agnostic to it. Empty lists are
+    preserved as [], matching how write_id_map emits a blank second column.
+    """
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    if "source1_entity_id" not in df.columns:
+        raise ValueError(f"{path}: missing source1_entity_id column; got {list(df.columns)}")
+    list_col = [c for c in df.columns if c != "source1_entity_id"][0]
+    out: dict[str, list[str]] = {}
+    for s1_id, packed in zip(df["source1_entity_id"], df[list_col]):
+        out[str(s1_id)] = [i for i in str(packed).split(",") if i]
+    return out
+
+
 def write_id_map(
     path: str | Path,
     id_map: dict[str, list[str] | set[str]],

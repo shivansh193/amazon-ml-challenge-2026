@@ -151,6 +151,29 @@ def test_predict_matches_shape_against_fake_model():
     assert matches.get("S1-1") == ["S2-1"], matches
 
 
+def test_save_load_constant_fallback_preserves_predictions():
+    """save_model/load_model round trip on the degenerate constant fallback
+    (no tokenizer, so the joblib/constant path, not save_pretrained). Exercises
+    load_model's dispatch on meta.json vs constant.joblib without a model
+    download -- the transformer save_pretrained path is standard HF API and is
+    exercised by real runs."""
+    import tempfile
+
+    fallback = run._ConstantPairClassifier(constant_label=1)
+    pairs = [({"name": "a", "address": "b", "country": "c"}, {"name": "d", "address": "e", "country": "f"})] * 5
+    before = run.score_pairs(fallback, None, pairs)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        run.save_model(tmp, fallback, None)
+        reloaded, tokenizer = run.load_model(tmp)
+        assert tokenizer is None, "constant fallback should reload with no tokenizer"
+        assert isinstance(reloaded, run._ConstantPairClassifier), type(reloaded)
+
+    after = run.score_pairs(reloaded, None, pairs)
+    assert np.allclose(before, after)
+    assert np.all(after == 1.0)
+
+
 def test_end_to_end_train_and_predict_round_trip():
     """Train a tiny REAL distilbert-base-uncased classifier on synthetic
     ground truth end-to-end (a couple of epochs, a handful of pairs -- this
@@ -215,5 +238,6 @@ if __name__ == "__main__":
     test_build_pairs_labeled_caps_negatives_per_entity()
     test_constant_pair_classifier_fallback_predicts_observed_label()
     test_predict_matches_shape_against_fake_model()
+    test_save_load_constant_fallback_preserves_predictions()
     test_end_to_end_train_and_predict_round_trip()
     print("all approach-4 checks passed")

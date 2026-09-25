@@ -80,10 +80,25 @@ def test_singleton_with_no_candidates_produces_no_matches():
     assert matches.get("S1-1", []) == [], matches
 
 
+def test_transliterated_name_surfaces_via_phonetic_blocking():
+    # "krishna"/"krisna" share no exact name or address token, so only the
+    # Soundex pass can surface this pair (both map to k625).
+    s1 = make_df([("S1-1", "Krishna Traders", "45 Harbor Road", "India")])
+    s2 = make_df([("S2-1", "Krisna Trading Co", "9 Totally Different Lane", "India")])
+    s3 = make_df([])
+
+    candidates = run.block(s1, s2, s3)
+    assert "S2-1" in candidates["S1-1"], candidates
+
+    candidates_no_phonetic = run.block(s1, s2, s3, use_phonetic=False)
+    assert candidates_no_phonetic.get("S1-1", []) == [], candidates_no_phonetic
+
+
 if __name__ == "__main__":
     test_legal_suffix_and_word_order_match()
     test_country_mismatch_is_rejected_even_if_name_identical()
     test_dba_name_but_matching_building_number_is_at_least_a_candidate()
     test_unrelated_business_is_not_a_false_positive()
     test_singleton_with_no_candidates_produces_no_matches()
+    test_transliterated_name_surfaces_via_phonetic_blocking()
     print("all approach-1 checks passed")

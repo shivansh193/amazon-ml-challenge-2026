@@ -37,6 +37,8 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from xgboost import XGBClassifier
 
+import joblib
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -45,6 +47,7 @@ from shared.blocking import (  # noqa: E402
     DEFAULT_MAX_TOKEN_DF,
     DEFAULT_MAX_TOKEN_DF_RATIO,
     block_candidates,
+    load_and_merge_candidates,
 )
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
@@ -229,6 +232,39 @@ class _ConstantClassifier:
         return np.column_stack([np.full(n, 1 - p), np.full(n, p)])
 
 
+_MODEL_VERSION = 1
+
+
+def save_model(path: str | Path, clf, featurizer: "Featurizer") -> None:
+    """Persist a trained (clf, featurizer) so you can skip the (expensive)
+    training pass on subsequent submissions -- train once, reuse. Includes the
+    fitted TF-IDF vectorizers (the Featurizer's only learned state) and the
+    feature-order contract, version-tagged so a stale save isn't silently
+    misread as a different feature layout.
+    """
+    joblib.dump(
+        {"version": _MODEL_VERSION, "feature_names": FEATURE_NAMES,
+         "clf": clf, "featurizer": featurizer},
+        path,
+    )
+
+
+def load_model(path: str | Path):
+    """Inverse of save_model() -> (clf, featurizer)."""
+    data = joblib.load(path)
+    if data.get("version") != _MODEL_VERSION:
+        raise ValueError(
+            f"{path}: model version {data.get('version')} != current {_MODEL_VERSION} "
+            "(retrain, the feature layout may have changed)."
+        )
+    if data.get("feature_names") != FEATURE_NAMES:
+        raise ValueError(
+            f"{path}: saved feature order {data.get('feature_names')} != current "
+            "{FEATURE_NAMES} (the classifier's columns would be misaligned)."
+        )
+    return data["clf"], data["featurizer"]
+
+
 def train_classifier(
     dataset_root: str,
     max_negatives_per_entity: int = 5,
@@ -236,20 +272,24 @@ def train_classifier(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_classifier_on(
-        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df, max_token_df_ratio
+        s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df,
+        max_token_df_ratio, use_phonetic, extra_candidates,
     )
 
 
 def _train_classifier_on(
     s1, s2, s3, gt, max_negatives_per_entity: int, seed: int,
     max_candidates: int = DEFAULT_MAX_CANDIDATES, max_token_df: int = DEFAULT_MAX_TOKEN_DF,
-    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO, use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     truth = ground_truth_to_dict(gt)
 
@@ -261,7 +301,9 @@ def _train_classifier_on(
     candidates = block(
         s1, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     featurizer = Featurizer()
     all_records = list(s1_records.values()) + list(other_records.values())
@@ -337,6 +379,8 @@ def local_validate(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    use_phonetic: bool = True,
+    extra_candidates: list[str] | None = None,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -358,13 +402,15 @@ def local_validate(
 
     clf, featurizer = _train_classifier_on(
         s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
-        max_candidates, max_token_df, max_token_df_ratio,
+        max_candidates, max_token_df, max_token_df_ratio, use_phonetic, extra_candidates,
     )
 
     candidates = block(
         s1_val, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     # recall ceiling: how many val entities have all-or-no true matches
     # reachable within their blocked candidates
@@ -390,21 +436,38 @@ def main():
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
     ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument(
-        "--local-validate", action="store_true",
-        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
-    )
-    ap.add_argument(
-        "--max-negatives-per-entity", type=int, default=5,
-        help="cap on sampled negative candidates per source1 entity during training",
-    )
+    ap.add_argument("--max-negatives-per-entity", type=int, default=5,
+        help="cap on sampled negative candidates per source1 entity during training")
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
     ap.add_argument("--max-token-df", type=int, default=DEFAULT_MAX_TOKEN_DF)
     ap.add_argument(
         "--max-token-df-ratio", type=float, default=DEFAULT_MAX_TOKEN_DF_RATIO,
         help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
     )
+    ap.add_argument(
+        "--no-phonetic", action="store_true",
+        help="disable the Soundex blocking pass (recall net for transliterated names)",
+    )
+    ap.add_argument(
+        "--save-model", default=None,
+        help="path to joblib-dump the trained (clf, featurizer) so later runs skip training",
+    )
+    ap.add_argument(
+        "--load-model", default=None,
+        help="skip training and load a previously --save-model'd joblib file",
+    )
+    ap.add_argument(
+        "--extra-candidates", nargs="*", default=None,
+        help="union one or more external candidate_pairs.tsv files (e.g. from "
+        "approach 03's embedding retrieval) into this approach's blocked candidates",
+    )
+    ap.add_argument(
+        "--local-validate", action="store_true",
+        help="sweep thresholds on a held-out split of train/ instead of writing a submission",
+    )
     args = ap.parse_args()
+
+    use_phonetic = not args.no_phonetic
 
     if args.local_validate:
         local_validate(
@@ -412,15 +475,22 @@ def main():
             thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-            max_token_df_ratio=args.max_token_df_ratio,
+            max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
+            extra_candidates=args.extra_candidates,
         )
         return
 
-    clf, featurizer = train_classifier(
-        args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
-        max_candidates=args.max_candidates, max_token_df=args.max_token_df,
-        max_token_df_ratio=args.max_token_df_ratio,
-    )
+    if args.load_model:
+        clf, featurizer = load_model(args.load_model)
+    else:
+        clf, featurizer = train_classifier(
+            args.dataset_root, max_negatives_per_entity=args.max_negatives_per_entity,
+            max_candidates=args.max_candidates, max_token_df=args.max_token_df,
+            max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
+            extra_candidates=args.extra_candidates,
+        )
+        if args.save_model:
+            save_model(args.save_model, clf, featurizer)
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
@@ -429,7 +499,9 @@ def main():
     candidates = block(
         s1, s2, s3, max_candidates=args.max_candidates,
         max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+        use_phonetic=use_phonetic,
     )
+    candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
 
     out_dir = Path(args.output_dir)

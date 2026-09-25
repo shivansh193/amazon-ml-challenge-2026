@@ -8,6 +8,7 @@ from pathlib import Path
 
 from shared.eval import f_beta_for_entity, macro_f_beta
 from shared.submission import write_matching_results
+from shared.text_utils import soundex
 
 
 def test_f_beta_for_entity():
@@ -49,8 +50,51 @@ def test_write_matching_results_covers_all_ids_and_dedupes():
         assert set(rows["S1-1"].split(",")) == {"S2-1", "S3-1"}
 
 
+def test_soundex():
+    # classic Soundex reference values
+    assert soundex("robert") == "r163"
+    assert soundex("rupert") == "r163"
+    # transliteration/typo variants collapse to the same key
+    assert soundex("krishna") == soundex("krisna")
+    assert soundex("smith") == soundex("smyth")
+    # same code across h/w collapses, across vowels repeats
+    assert soundex("ashcraft") == "a261"
+    # no usable letters -> empty key, callers drop it
+    assert soundex("78432") == ""
+    assert soundex("") == ""
+    # always 4 chars
+    assert len(soundex("lee")) == 4
+
+
+def test_read_id_map_and_merge_round_trip():
+    """read_id_map + merge_candidates: base-first, dedupe, cap per entity."""
+    from shared.blocking import merge_candidates
+    from shared.submission import read_id_map, write_candidate_pairs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "candidate_pairs.tsv"
+        write_candidate_pairs(
+            path, {"S1-1": ["S2-1"], "S1-2": []}, ["S1-1", "S1-2"],
+        )
+        loaded = read_id_map(path)
+        assert loaded == {"S1-1": ["S2-1"], "S1-2": []}, loaded
+
+    # base ordering preserved, extras appended and deduped
+    merged = merge_candidates({"S1-1": ["S2-9"], "S1-2": []}, loaded, max_candidates=20)
+    assert merged["S1-1"] == ["S2-9", "S2-1"], merged
+    assert merged["S1-2"] == [], merged
+    assert set(merged.keys()) == {"S1-1", "S1-2"}, set(merged.keys())
+
+    # hard cap is honored even when extras overflow
+    big_extras = {f"S-{i}" for i in range(50)}
+    capped = merge_candidates({"S1-1": []}, {"S1-1": list(big_extras)}, max_candidates=20)
+    assert len(capped["S1-1"]) == 20, capped
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
     test_write_matching_results_covers_all_ids_and_dedupes()
+    test_soundex()
+    test_read_id_map_and_merge_round_trip()
     print("all shared/tests.py checks passed")

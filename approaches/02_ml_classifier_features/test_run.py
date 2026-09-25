@@ -197,6 +197,46 @@ def test_end_to_end_train_and_predict_round_trip():
     assert np.all((probs >= 0) & (probs <= 1))
 
 
+def test_save_load_model_round_trip_preserves_predictions():
+    """Train on the tiny end-to-end data, save, reload, and confirm predicted
+    matches are identical -- verifies save_model/load_model + featurizer
+    persistence (including fitted TF-IDF vectorizers)."""
+    import tempfile
+
+    s1 = make_df([
+        ("S1-1", "Acme Corporation", "12 Main Road", "US"),
+        ("S1-2", "Blue Ocean Traders Pvt Ltd", "45 Harbor Road", "India"),
+    ])
+    s2 = make_df([
+        ("S2-1", "Acme Corp", "12 Main Rd", "US"),            # true match S1-1
+        ("S2-2", "Blue Ocean Traders Limited", "45 Harbor Rd", "India"),  # true match S1-2
+        ("S2-3", "Acme Traders", "900 Far Away Blvd", "US"),   # blocked, not a match
+    ])
+    s3 = make_df([])
+    gt = pd.DataFrame(
+        [("S1-1", "S2-1"), ("S1-2", "S2-2")],
+        columns=["source1_entity_id", "matched_entity_ids"],
+    )
+
+    clf, featurizer = run._train_classifier_on(
+        s1, s2, s3, gt, max_negatives_per_entity=5, seed=42,
+    )
+    candidates = run.block(s1, s2, s3)
+    before = run.predict_matches(clf, featurizer, candidates, s1, s2, s3, threshold=0.5)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "model.joblib"
+        run.save_model(path, clf, featurizer)
+        assert path.exists(), "save_model did not write a file"
+        loaded_clf, loaded_featurizer = run.load_model(path)
+
+    after = run.predict_matches(loaded_clf, loaded_featurizer, candidates, s1, s2, s3, threshold=0.5)
+    assert before == after, (before, after)
+    # true matches are retained (this is a tiny synthetic set with 1 negative, so we
+    # only assert the round-trip is stable and positives survive, not classifier quality)
+    assert "S2-1" in before["S1-1"] and "S2-2" in before["S1-2"], before
+
+
 if __name__ == "__main__":
     test_legal_suffix_and_word_order_match_is_a_candidate()
     test_country_mismatch_is_not_a_candidate_even_if_name_identical()
@@ -207,4 +247,5 @@ if __name__ == "__main__":
     test_build_pairs_labeled_includes_ground_truth_positive_even_if_unblocked()
     test_build_pairs_labeled_caps_negatives_per_entity()
     test_end_to_end_train_and_predict_round_trip()
+    test_save_load_model_round_trip_preserves_predictions()
     print("all approach-2 checks passed")
