@@ -148,69 +148,95 @@ def _try_import_faiss():
         return None
 
 
-APPROX_INDEX_THRESHOLD = 50_000
-DEFAULT_NPROBE = 16
+DEFAULT_NLIST = 4096
+DEFAULT_HNSW_M = 32
+DEFAULT_HNSW_EF = 200
+DEFAULT_MAX_BYTES = 1 << 30  # 1 GiB budget for the numpy fallback's per-chunk similarity matrix
 
 
 def build_index(
     embeddings: np.ndarray,
     use_faiss: bool = True,
-    use_approx: bool | None = None,
-    nlist: int | None = None,
-    nprobe: int = DEFAULT_NPROBE,
+    index_kind: str = "auto",
+    nlist: int = DEFAULT_NLIST,
+    hnsw_m: int = DEFAULT_HNSW_M,
+    hnsw_ef: int = DEFAULT_HNSW_EF,
+    train_sample: int = 200_000,
 ):
     """Nearest-neighbor index over L2-normalized embeddings (inner product ==
-    cosine similarity). Returns (kind, backing_object); `use_faiss=False` is
-    exposed purely so tests can exercise the numpy fallback path even in an
-    environment where faiss IS installed.
+    cosine similarity). Returns (kind, backing_object).
 
-    `use_approx=None` (default) auto-picks: exact IndexFlatIP below
-    APPROX_INDEX_THRESHOLD vectors (matches existing test expectations at
-    small scale), IVF above it. Exact search is O(n) per query -- at the
-    real ~10.3M-record Source-2/3 pool that's on the order of petaflops for
-    a few hundred thousand queries, realistically hours on CPU-only faiss.
-    IVF trades a small amount of recall for a large constant-factor speedup
-    by only searching `nprobe` of `nlist` clusters per query.
+    index_kind:
+      - "flat"  : exact, O(n) per query (faiss.IndexFlatIP). Fine for tests and
+                  small pools, infeasible at the real ~10M scale.
+      - "ivf"   : inverted file (IndexIVFFlat) -- trained on up to `train_sample`
+                  rows, sublinear scan. Best memory/quality trade-off for big pools.
+      - "hnsw"  : graph (IndexHNSWFlat), no training pass, best recall/speed at
+                  very large n but higher index memory.
+      - "auto"  : flat for n <= 100k, ivf up to ~2M, hnsw above that.
+
+    Embedding inner-product == cosine only because callers L2-normalize first
+    (see embed_records); that is enforced here by using METRIC_INNER_PRODUCT.
+
+    `use_faiss=False` forces the ("numpy", matrix) fallback -- exposed so tests
+    can exercise the numpy path even when faiss IS installed.
     """
-    if embeddings.shape[0] == 0:
+    n = embeddings.shape[0]
+    if n == 0:
         return ("empty", None)
+    embs = embeddings.astype(np.float32)
 
-    n, dim = embeddings.shape
-    if use_approx is None:
-        use_approx = n > APPROX_INDEX_THRESHOLD
+    if not use_faiss:
+        return ("numpy", embs)
 
-    faiss = _try_import_faiss() if use_faiss else None
-    if faiss is not None:
-        if use_approx:
-            if nlist is None:
-                nlist = max(100, min(4096, int(n ** 0.5)))
-            quantizer = faiss.IndexFlatIP(dim)
-            index = faiss.IndexIVFFlat(quantizer, dim, nlist, faiss.METRIC_INNER_PRODUCT)
-            rng = np.random.default_rng(0)
-            train_size = min(n, max(nlist * 40, 100_000))
-            train_sample = (
-                embeddings[rng.choice(n, size=train_size, replace=False)]
-                if train_size < n else embeddings
-            )
-            index.train(train_sample.astype(np.float32))
-            index.add(embeddings.astype(np.float32))
-            index.nprobe = nprobe
-            return ("faiss", index)
+    faiss = _try_import_faiss()
+    if faiss is None:
+        return ("numpy", embs)
 
+    dim = embs.shape[1]
+    kind = index_kind
+    if kind == "auto":
+        if n <= 100_000:
+            kind = "flat"
+        elif n <= 2_000_000:
+            kind = "ivf"
+        else:
+            kind = "hnsw"
+
+    if kind == "flat":
         index = faiss.IndexFlatIP(dim)
-        index.add(embeddings.astype(np.float32))
-        return ("faiss", index)
+        index.add(embs)
+        return ("faiss-flat", index)
 
-    # Fallback: keep the raw matrix, search does a batched dot product.
-    return ("numpy", embeddings.astype(np.float32))
+    if kind == "ivf":
+        quantizer = faiss.IndexFlatIP(dim)
+        index = faiss.IndexIVFFlat(quantizer, dim, nlist, faiss.METRIC_INNER_PRODUCT)
+        sample = embs if n <= train_sample else embs[np.linspace(0, n - 1, train_sample).astype(int)]
+        index.train(sample)
+        index.add(embs)
+        index.nprobe = max(nlist // 64, 8)
+        return ("faiss-ivf", index)
+
+    # hnsw
+    index = faiss.IndexHNSWFlat(dim, hnsw_m, faiss.METRIC_INNER_PRODUCT)
+    index.hnsw.efConstruction = 200
+    index.add(embs)
+    index.hnsw.ef = hnsw_ef
+    return ("faiss-hnsw", index)
 
 
-def _numpy_topk_search(query_embeddings: np.ndarray, embeddings: np.ndarray, top_k: int):
+def _numpy_topk_search(
+    query_embeddings: np.ndarray, embeddings: np.ndarray, top_k: int,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+):
     """Batched cosine-similarity top-k without faiss.
 
     Both inputs are assumed L2-normalized, so a plain matrix product gives
-    cosine similarity for every (query, other) pair at once -- still a single
-    vectorized numpy op, not a per-row Python loop.
+    cosine similarity for every (query, other) pair at once. To avoid OOM on the
+    real ~10M-record pool (a full `(n_queries x n_other)` matrix is terabytes),
+    queries are processed in chunks sized to stay under `max_bytes` per chunk:
+    `chunk = max(1, max_bytes // (n_other * 4))`. Each chunk is a single
+    vectorized numpy op -- still no per-row Python loop.
     """
     n_queries = query_embeddings.shape[0]
     n_other = embeddings.shape[0]
@@ -218,21 +244,27 @@ def _numpy_topk_search(query_embeddings: np.ndarray, embeddings: np.ndarray, top
     if k == 0:
         return np.zeros((n_queries, 0), dtype=np.float32), np.zeros((n_queries, 0), dtype=np.int64)
 
-    sims = query_embeddings.astype(np.float32) @ embeddings.T  # (n_queries, n_other)
-    if k < n_other:
-        part = np.argpartition(-sims, k - 1, axis=1)[:, :k]
-    else:
-        part = np.tile(np.arange(n_other), (n_queries, 1))
+    chunk = max(1, int(max_bytes // (n_other * 4)))
+    out_scores, out_idx = [], []
+    for start in range(0, n_queries, chunk):
+        q = query_embeddings[start:start + chunk]  # (c, dim)
+        sims = q @ embeddings.T  # (c, n_other) -- stays under max_bytes by construction
+        if k < n_other:
+            part = np.argpartition(-sims, k - 1, axis=1)[:, :k]
+        else:
+            part = np.tile(np.arange(n_other), (q.shape[0], 1))
+        row_idx = np.arange(q.shape[0])[:, None]
+        ps = sims[row_idx, part]
+        order = np.argsort(-ps, axis=1)
+        out_scores.append(ps[row_idx, order])
+        out_idx.append(part[row_idx, order])
+    return np.concatenate(out_scores, axis=0), np.concatenate(out_idx, axis=0)
 
-    row_idx = np.arange(n_queries)[:, None]
-    part_scores = sims[row_idx, part]
-    order = np.argsort(-part_scores, axis=1)
-    sorted_idx = part[row_idx, order]
-    sorted_scores = part_scores[row_idx, order]
-    return sorted_scores, sorted_idx
 
-
-def search_index(index, query_embeddings: np.ndarray, top_k: int):
+def search_index(
+    index, query_embeddings: np.ndarray, top_k: int,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+):
     """Return (scores, indices) of shape (n_queries, <=top_k) -- indices into
     the embedding matrix build_index() was given."""
     kind, obj = index
@@ -240,16 +272,17 @@ def search_index(index, query_embeddings: np.ndarray, top_k: int):
     if kind == "empty" or n_queries == 0:
         return np.zeros((n_queries, 0), dtype=np.float32), np.zeros((n_queries, 0), dtype=np.int64)
 
-    if kind == "faiss":
-        return obj.search(query_embeddings.astype(np.float32), top_k)
+    if kind == "numpy":
+        return _numpy_topk_search(query_embeddings, obj, top_k, max_bytes=max_bytes)
 
-    return _numpy_topk_search(query_embeddings, obj, top_k)
+    return obj.search(query_embeddings.astype(np.float32), top_k)
 
 
 def nearest_neighbor_candidates(
     s1_ids: list[str], s1_emb: np.ndarray, other_ids: list[str], other_emb: np.ndarray,
-    top_k: int, use_faiss: bool = True,
-    use_approx: bool | None = None, nlist: int | None = None, nprobe: int = DEFAULT_NPROBE,
+    top_k: int, use_faiss: bool = True, index_kind: str = "auto",
+    nlist: int = DEFAULT_NLIST, hnsw_m: int = DEFAULT_HNSW_M,
+    hnsw_ef: int = DEFAULT_HNSW_EF, max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> dict[str, list[tuple[str, float]]]:
     """dict[s1_entity_id, list[(candidate_entity_id, cosine_sim)]], sorted
     descending by similarity, capped at top_k. Every s1 id gets an entry
@@ -260,8 +293,11 @@ def nearest_neighbor_candidates(
     if not s1_ids or not other_ids:
         return candidates
 
-    index = build_index(other_emb, use_faiss=use_faiss, use_approx=use_approx, nlist=nlist, nprobe=nprobe)
-    scores, indices = search_index(index, s1_emb, top_k)
+    index = build_index(
+        other_emb, use_faiss=use_faiss, index_kind=index_kind, nlist=nlist,
+        hnsw_m=hnsw_m, hnsw_ef=hnsw_ef,
+    )
+    scores, indices = search_index(index, s1_emb, top_k, max_bytes=max_bytes)
 
     n_other = len(other_ids)
     for row, s1_id in enumerate(s1_ids):
@@ -297,9 +333,12 @@ def local_validate(
     val_fraction: float = 0.2,
     batch_size: int = DEFAULT_BATCH_SIZE,
     embed_fn=None,
-    use_approx: bool | None = None,
-    nlist: int | None = None,
-    nprobe: int = DEFAULT_NPROBE,
+    use_faiss: bool = True,
+    index_kind: str = "auto",
+    nlist: int = DEFAULT_NLIST,
+    hnsw_m: int = DEFAULT_HNSW_M,
+    hnsw_ef: int = DEFAULT_HNSW_EF,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ):
     """Sweep thresholds on a held-out split of train/, report the blocking
     (retrieval) recall ceiling, avg candidates/entity, and macro F_0.5 per
@@ -322,7 +361,7 @@ def local_validate(
 
     candidates_with_scores = nearest_neighbor_candidates(
         s1_ids, s1_emb, other_ids, other_emb, top_k,
-        use_approx=use_approx, nlist=nlist, nprobe=nprobe,
+        index_kind="flat",  # val pool is small; exact search for a trustworthy score
     )
 
     candidate_sizes = [len(v) for v in candidates_with_scores.values()]
@@ -351,25 +390,38 @@ def main():
     ap.add_argument("--threshold", type=float, default=0.80)
     ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     ap.add_argument(
+        "--index-kind", default="auto", choices=["auto", "flat", "ivf", "hnsw"],
+        help="faiss index type for candidate retrieval. 'auto' picks flat/ivf/hnsw "
+        "by pool size; use 'flat' for exact small-pool runs, ivf/hnsw for the real "
+        "~5M-pool (IndexFlatIP is O(n)/query and the numpy fallback OOMs at that "
+        "scale). Use --no-faiss to force the chunked numpy fallback.",
+    )
+    ap.add_argument("--nlist", type=int, default=DEFAULT_NLIST, help="IVF nlist (ignored unless --index-kind ivf)")
+    ap.add_argument("--hnsw-m", type=int, default=DEFAULT_HNSW_M, help="HNSW graph degree (ignored unless --index-kind hnsw)")
+    ap.add_argument("--hnsw-ef", type=int, default=DEFAULT_HNSW_EF, help="HNSW search ef (ignored unless --index-kind hnsw)")
+    ap.add_argument(
+        "--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
+        help="memory budget (bytes) for the numpy fallback's per-chunk similarity matrix",
+    )
+    ap.add_argument(
+        "--no-faiss", action="store_true",
+        help="force the chunked numpy cosine top-k fallback (no faiss index)",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
-    ap.add_argument(
-        "--exact-index", action="store_true",
-        help=f"force exact IndexFlatIP search even above {APPROX_INDEX_THRESHOLD} records "
-             "(slow at real scale -- only for small debugging runs)",
-    )
-    ap.add_argument("--nlist", type=int, default=None, help="IVF cluster count (auto by default)")
-    ap.add_argument("--nprobe", type=int, default=DEFAULT_NPROBE, help="IVF clusters searched per query")
     args = ap.parse_args()
-    use_approx = False if args.exact_index else None
+
+    use_faiss = not args.no_faiss
 
     if args.local_validate:
         local_validate(
             args.dataset_root,
             thresholds=[0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
             model_name=args.model_name, top_k=args.top_k, batch_size=args.batch_size,
-            use_approx=use_approx, nlist=args.nlist, nprobe=args.nprobe,
+            use_faiss=use_faiss, index_kind=args.index_kind, nlist=args.nlist,
+            hnsw_m=args.hnsw_m, hnsw_ef=args.hnsw_ef, max_bytes=args.max_bytes,
         )
         return
 
@@ -384,7 +436,8 @@ def main():
 
     candidates_with_scores = nearest_neighbor_candidates(
         s1_ids, s1_emb, other_ids, other_emb, args.top_k,
-        use_approx=use_approx, nlist=args.nlist, nprobe=args.nprobe,
+        use_faiss=use_faiss, index_kind=args.index_kind, nlist=args.nlist,
+        hnsw_m=args.hnsw_m, hnsw_ef=args.hnsw_ef, max_bytes=args.max_bytes,
     )
     matches = apply_threshold(candidates_with_scores, args.threshold)
     candidates = {k: [c for c, _ in v] for k, v in candidates_with_scores.items()}
