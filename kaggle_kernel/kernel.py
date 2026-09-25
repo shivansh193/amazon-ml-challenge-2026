@@ -75,23 +75,35 @@ def main():
             print(" ", p.relative_to(DATA_SRC), p.stat().st_size)
 
     sys.path.insert(0, str(REPO))
-    result = subprocess.run(
-        [
-            sys.executable, str(REPO / "scripts" / "run_all_approaches.py"),
-            "--only", "03_embedding_similarity", "04_finetuned_pair_classifier",
-            "--dataset-root", str(DATA_SRC),
-            "--local-validate",
-        ],
-        cwd=str(REPO),
-    )
 
+    # Run SEQUENTIALLY, not via scripts/run_all_approaches.py's parallel
+    # launch: each approach independently loads the full ~1.3GB of training
+    # DataFrames via its own load_split() call. Running both at once nearly
+    # doubles peak memory before either gets to the real work -- measured:
+    # this OOM-killed (exit -9) both processes on the previous attempt,
+    # within seconds of model-weight loading, well before any embedding or
+    # training actually started.
+    exit_codes = {}
     for name in ["03_embedding_similarity", "04_finetuned_pair_classifier"]:
-        log_path = REPO / "output" / name / "run.log"
-        if log_path.exists():
-            print(f"\n===== {name}/run.log =====")
-            print(log_path.read_text())
+        print(f"\n===== running {name} =====")
+        out_dir = REPO / "output" / name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            [
+                sys.executable, str(REPO / "approaches" / name / "run.py"),
+                "--dataset-root", str(DATA_SRC),
+                "--local-validate",
+            ],
+            cwd=str(REPO),
+        )
+        exit_codes[name] = result.returncode
+        print(f"===== {name} exit code: {result.returncode} =====")
 
-    sys.exit(result.returncode)
+    failed = [n for n, c in exit_codes.items() if c != 0]
+    if failed:
+        print(f"\n{len(failed)} approach(es) failed: {failed}")
+        sys.exit(1)
+    print("\nBoth approaches completed.")
 
 
 if __name__ == "__main__":
