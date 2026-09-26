@@ -229,6 +229,14 @@ def test_placeholder_tokens_stripped_from_address():
     assert "null" not in b.split(), b
 
 
+def test_leading_zeros_stripped_from_address_numbers():
+    """Real train pair: "4789 Sandra Lane" vs "004789 Sandra Ln"."""
+    assert normalize_address("4789 Sandra Lane, MN", "us").split()[0] == "4789"
+    assert normalize_address("004789 Sandra Ln, Minnesota", "us").split()[0] == "4789"
+    assert "2145" in normalize_address("Khasra No. 02145/3/2, Neemuch", "india").split()
+    assert normalize_address("0 main st").split()[0] == "0"
+
+
 def test_reverse_pass_recovers_record_crowded_out_by_forward_cap():
     """Forward ranking for A prefers n1 (shares A's rare name word "widgets");
     the true record r only shares A's address words, which are common on the
@@ -274,8 +282,9 @@ def test_name_address_row_and_series_normalization_agree():
         "2932 Cornwall Road, Unit APARTMENT 2, Dundalk, MD",
         "Pl.no. 32, Krishnagiri, Dharmapuri, TN",
         "628 King Avenue, Waukomis, Oklahoma, N/A",
+        "004789 Sandra Ln, Minnesota, ST PAUL",
     ])
-    countries = pd.Series(["us", "india", "us"])
+    countries = pd.Series(["us", "india", "us", "us"])
     row_wise_a = [normalize_address(a, c) for a, c in zip(addresses, countries)]
     vectorized_a = list(normalize_address_series(addresses, countries))
     assert row_wise_a == vectorized_a, list(zip(row_wise_a, vectorized_a))
@@ -300,6 +309,7 @@ if __name__ == "__main__":
     test_dba_marker_keeps_real_suffix_name()
     test_short_digit_address_tokens_join_the_word_pool()
     test_placeholder_tokens_stripped_from_address()
+    test_leading_zeros_stripped_from_address_numbers()
     test_reverse_pass_recovers_record_crowded_out_by_forward_cap()
     test_name_address_row_and_series_normalization_agree()
     print("all shared/tests.py checks passed")

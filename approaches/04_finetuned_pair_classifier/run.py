@@ -592,6 +592,7 @@ def main():
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
+    ap.add_argument("--dump-scores", default=None, help="pickle the raw per-pair test scores here")
     args = ap.parse_args()
 
     use_phonetic = not args.no_phonetic
@@ -636,10 +637,20 @@ def main():
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(model, tokenizer, candidates, s1, s2, s3)
+    out_dir = Path(args.output_dir)
+    if args.dump_scores:
+        # raw per-pair scores, so decoding changes (thresholds, margin gating)
+        # can be re-applied later without another GPU scoring pass
+        import pickle
+        try:
+            with open(args.dump_scores, "wb") as f:
+                pickle.dump(scored, f, protocol=pickle.HIGHEST_PROTOCOL)
+            print(f"Wrote raw scores -> {args.dump_scores}")
+        except Exception as e:  # never lose the submission over the optional dump
+            print(f"WARNING: could not dump scores ({e}); continuing to write submission")
     if not args.no_exclusive:
         scored = exclusive_assignment(scored)
 
-    out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
     for i, threshold in enumerate(args.threshold):
         matches = apply_threshold(scored, threshold)

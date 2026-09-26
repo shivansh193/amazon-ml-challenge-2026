@@ -77,6 +77,11 @@ def _alternation(words) -> re.Pattern:
 _ADDRESS_ABBR_RE = _alternation(ADDRESS_ABBREVIATIONS)
 _COUNTRY_ABBR_RES = {c: _alternation(m) for c, m in COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.items()}
 
+# Noise pads numbers with leading zeros ("004789 Sandra Ln" for "4789 Sandra
+# Lane", "Khasra No. 02145/3/2" for "2145/3/2"), which breaks exact digit
+# matching -- the strongest address signal. "0" alone is left as is.
+_LEADING_ZEROS_RE = re.compile(r"\b0+(\d)")
+
 # Literal placeholder tokens that carry no address signal
 # (docs/DATA_PATTERNS_REPORT.md #10).
 PLACEHOLDER_PATTERN = re.compile(r"\bn\s*/\s*a\b|\b(?:null|none|nil)\b", re.IGNORECASE)
@@ -294,7 +299,7 @@ def normalize_name(name: str) -> str:
 def normalize_address(address: str, country: str | None = None) -> str:
     a = LANDMARK_PATTERN.sub("", address.lower()).strip()
     a = PLACEHOLDER_PATTERN.sub(" ", a)
-    a = _clean(a)
+    a = _LEADING_ZEROS_RE.sub(r"\1", _clean(a))
     overrides = COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.get((country or "").strip().lower(), {})
     tokens = [overrides.get(tok) or ADDRESS_ABBREVIATIONS.get(tok, tok) for tok in a.split()]
     return " ".join(tokens)
@@ -377,6 +382,7 @@ def normalize_address_series(addresses, countries=None):
     a = a.str.replace("&", " and ", regex=False)
     a = a.str.replace(r"[^\w\s]", " ", regex=True)
     a = a.str.replace(r"\s+", " ", regex=True).str.strip()
+    a = a.str.replace(_LEADING_ZEROS_RE, r"\1", regex=True)
     a = a.str.replace(_ADDRESS_ABBR_RE, lambda m: ADDRESS_ABBREVIATIONS[m.group(0)], regex=True)
     if countries is not None:
         norm_countries = countries.astype(str).str.strip().str.lower()
