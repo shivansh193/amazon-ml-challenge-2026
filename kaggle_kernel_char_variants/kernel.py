@@ -40,6 +40,7 @@ def main():
         [
             sys.executable, "-u", str(REPO / "scripts" / "measure_char_variants.py"),
             "--dataset-root", str(data_src),
+            "--max-dfs", "0.05", "0.1",
         ],
         cwd=str(REPO),
     )

@@ -21,7 +21,10 @@ import pandas as pd
 
 from shared.blocking import DEFAULT_MAX_CANDIDATES, normalize_records
 
-DEFAULT_MAX_DF = 0.01
+# 0.03 measured far better than 0.01 on a 50k validation sample (top-20
+# pair recall 0.930 vs 0.858, oracle F_0.5 0.973 vs 0.937): 0.01 kept only
+# ~6-11 trigrams per record, dropping useful ones along with stopwords
+DEFAULT_MAX_DF = 0.03
 
 
 def _topn_scipy(Q, PT, k, chunk=500):

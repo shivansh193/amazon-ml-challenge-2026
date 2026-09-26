@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--dataset-root", default="dataset")
     ap.add_argument("--val-sample", type=int, default=50_000)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--max-dfs", type=float, nargs="+", default=[0.01, 0.03])
     args = ap.parse_args()
 
     data = load_split(args.dataset_root, "train")
@@ -60,7 +61,7 @@ def main():
         q = q_all[q_all["country"] == country]
         p = pool[pool["country"] == country]
         qids = list(q["entity_id"])
-        for max_df in (0.01, 0.03):
+        for max_df in args.max_dfs:
             top = _char_topk(record_text(q), record_text(p), p["entity_id"].to_numpy(), 40, max_df)
             for k in (20, 30, 40):
                 lists.setdefault(f"main top-{k} max_df={max_df}", {}).update(zip(qids, (t[:k] for t in top)))
@@ -84,7 +85,7 @@ def main():
     for label, cand in lists.items():
         if label.startswith("main"):
             report(label, cand)
-    for df in (0.01, 0.03):
+    for df in args.max_dfs:
         for k in (20, 40):
             main = lists[f"main top-{k} max_df={df}"]
             merged = {s: list(dict.fromkeys(main.get(s, []) + lists["extra name-only (no-address pool)"].get(s, [])

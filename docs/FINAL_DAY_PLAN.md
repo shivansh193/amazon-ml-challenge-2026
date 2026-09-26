@@ -65,6 +65,25 @@ partial/sort, source flag: all within +/-0.001).
 - Licenses: DistilBERT (Apache 2.0), XGBoost (Apache 2.0) fit the rule.
   anyascii is an offline transliteration table, not an external lookup.
 
+## Retrieval results (05:50) — the biggest lever left
+
+`char-variants` on a 50k validation sample (oracle = perfect scorer):
+
+| Retrieval | Pair recall | Oracle F_0.5 |
+|---|---|---|
+| top-20, max_df 0.01 (used by tonight's runs) | 0.858 | 0.937 |
+| top-20, max_df 0.03 | 0.930 | 0.973 |
+| top-40, max_df 0.03 + targeted passes | **0.950** | **0.981** |
+
+max_df 0.01 kept only ~6-11 trigrams per record. **`DEFAULT_MAX_DF` is now
+0.03.** A second sweep (max_df 0.05 / 0.1) is running as `char-variants`
+v2. Approach 4 reached ~96% of its oracle (0.9095 of 0.9488), so a 0.981
+ceiling projects to ~0.94 before better training.
+
+Tried for France-style generalization: a language-agnostic abbreviation
+match feature (prefix/subsequence) gave +0.002 within-country, +0.002 on an
+unseen country. Small; not a priority.
+
 ## Runs in flight (Kaggle account `shivanshkalra`)
 
 | Kernel | Produces | Use |
