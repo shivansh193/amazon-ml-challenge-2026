@@ -91,10 +91,33 @@ def test_read_id_map_and_merge_round_trip():
     assert len(capped["S1-1"]) == 20, capped
 
 
+def test_capped_join_chunking_matches_single_pass():
+    import random
+    import pandas as pd
+    from shared.blocking import _capped_join
+
+    rng = random.Random(0)
+    toks = [f"t{i}" for i in range(15)]
+
+    def frame(prefix, n):
+        rows = [(f"{prefix}{i}", tok, rng.choice(["in", "us"]))
+                for i in range(n) for tok in rng.sample(toks, 3)]
+        return pd.DataFrame(rows, columns=["entity_id", "token", "country"])
+
+    s1, other = frame("A", 40), frame("B", 200)
+    args = (s1, other, 50, 5, 0.0)
+    whole = _capped_join(*args, max_join_rows=10**12)
+    chunked = _capped_join(*args, max_join_rows=1)
+    assert len(whole) > 0
+    as_set = lambda df: set(map(tuple, df.to_numpy()))
+    assert as_set(chunked) == as_set(whole), (len(chunked), len(whole))
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
     test_write_matching_results_covers_all_ids_and_dedupes()
     test_soundex()
     test_read_id_map_and_merge_round_trip()
+    test_capped_join_chunking_matches_single_pass()
     print("all shared/tests.py checks passed")

@@ -58,7 +58,13 @@ DEFAULT_MAX_TOKEN_DF = 200
 # max(max_token_df, max_token_df_ratio * other_pool_size), so the absolute
 # floor still applies to small pools (tests, quick samples) while large
 # pools get a cutoff that actually scales with corpus size.
-DEFAULT_MAX_TOKEN_DF_RATIO = 0.002
+#
+# 0.002 (~20.6K cutoff at 10.3M) made the token join ~8B rows on the val split
+# alone -- 0.0005 (~5K) is ~5x less join work; override with
+# --max-token-df-ratio if you have the time/RAM for more recall.
+DEFAULT_MAX_TOKEN_DF_RATIO = 0.0005
+# Max (s1, other) pair rows expanded at once inside _capped_join (~1-2GB peak).
+DEFAULT_MAX_JOIN_ROWS = 20_000_000
 MIN_TOKEN_LEN = 3
 MIN_DIGIT_TOKEN_LEN = 4
 
@@ -152,6 +158,7 @@ def _capped_join(
     max_token_df: int,
     max_candidates: int,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
+    max_join_rows: int = DEFAULT_MAX_JOIN_ROWS,
 ) -> pd.DataFrame:
     """Join on (token, country), dropping tokens too common to be useful and
     capping the kept candidates per Source-1 entity by summed IDF.
@@ -182,16 +189,60 @@ def _capped_join(
     if s1_f.empty or other_f.empty:
         return empty
 
-    merged = s1_f.merge(other_f, on=["token", "country"], suffixes=("_s1", "_other"))
-    if merged.empty:
-        return empty
+    # Integer-code everything and expand the join with numpy, one chunk of
+    # Source-1 entities at a time. A single pandas merge here is what OOM'd:
+    # at the ratio cutoff, common-but-kept tokens make the full join billions
+    # of rows (measured 6.2B on the 441K-entity val split). Each entity lives
+    # in exactly one chunk, so its top-k is exact.
+    countries = pd.Index(pd.unique(pd.concat([s1_f["country"], other_f["country"]])))
+    token_index = pd.Index(good_tokens)
 
-    merged["weight"] = merged["token"].map(idf).astype(float)
-    scored = merged.groupby(["entity_id_s1", "entity_id_other"])["weight"].sum().reset_index()
-    scored = scored.sort_values(["entity_id_s1", "weight"], ascending=[True, False])
-    scored["_rank"] = scored.groupby("entity_id_s1").cumcount()
-    top = scored[scored["_rank"] < max_candidates]
-    return top[["entity_id_s1", "entity_id_other"]]
+    def join_key(df):
+        return token_index.get_indexer(df["token"]).astype(np.int64) * len(countries) + countries.get_indexer(df["country"])
+
+    s1_codes, s1_ids = pd.factorize(s1_f["entity_id"])
+    other_codes, other_ids = pd.factorize(other_f["entity_id"])
+
+    b_key = join_key(other_f)
+    order = np.argsort(b_key, kind="stable")
+    b_key, b_other = b_key[order], other_codes[order]
+    a_key = join_key(s1_f)
+    order = np.argsort(s1_codes, kind="stable")
+    a_s1, a_key = s1_codes[order], a_key[order]
+    a_weight = idf.to_numpy(dtype=np.float64)[a_key // len(countries)]
+
+    lo = np.searchsorted(b_key, a_key, "left")
+    n = np.searchsorted(b_key, a_key, "right") - lo
+    per_entity = np.bincount(a_s1, weights=n, minlength=len(s1_ids))
+    row_chunk = (np.cumsum(per_entity) // max(max_join_rows, 1)).astype(np.int64)[a_s1]
+    bounds = np.flatnonzero(np.diff(row_chunk)) + 1
+    n_other_ids = len(other_ids)
+
+    kept_s1, kept_other = [], []
+    for st, en in zip(np.r_[0, bounds], np.r_[bounds, len(a_s1)]):
+        cn = n[st:en]
+        total = int(cn.sum())
+        if total == 0:
+            continue
+        pos = np.repeat(lo[st:en] - (np.cumsum(cn) - cn), cn) + np.arange(total)
+        pair = np.repeat(a_s1[st:en].astype(np.int64), cn) * n_other_ids + b_other[pos]
+        summed = pd.Series(np.repeat(a_weight[st:en], cn)).groupby(pair).sum()
+        del pos, pair
+        gs, go = np.divmod(summed.index.to_numpy(), n_other_ids)
+        order = np.lexsort((go, -summed.to_numpy(), gs))  # ties broken by other-id order
+        gs, go = gs[order], go[order]
+        starts = np.r_[0, np.flatnonzero(np.diff(gs)) + 1]
+        rank = np.arange(len(gs)) - np.repeat(starts, np.diff(np.r_[starts, len(gs)]))
+        keep = rank < max_candidates
+        kept_s1.append(gs[keep])
+        kept_other.append(go[keep])
+
+    if not kept_s1:
+        return empty
+    return pd.DataFrame({
+        "entity_id_s1": np.asarray(s1_ids)[np.concatenate(kept_s1)],
+        "entity_id_other": np.asarray(other_ids)[np.concatenate(kept_other)],
+    })
 
 
 def block_candidates(

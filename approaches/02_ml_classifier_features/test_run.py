@@ -237,6 +237,32 @@ def test_save_load_model_round_trip_preserves_predictions():
     assert "S2-1" in before["S1-1"] and "S2-2" in before["S1-2"], before
 
 
+def test_batched_tfidf_cosine_matches_sklearn_and_probs_match_predictions():
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    s1 = make_df([("S1-1", "Acme Corp", "12 Main Rd", "US"), ("S1-2", "Zephyr Bakery", "", "US")])
+    s2 = make_df([("S2-1", "Corporation Acme", "12 Main Road", "US"), ("S2-2", "Zephyr Bakes", "9 Elm St", "US")])
+    recs = {**run._records_by_id(s1), **run._records_by_id(s2)}
+    featurizer = run.Featurizer().fit(list(recs.values()))
+    pairs = [(recs["S1-1"], recs["S2-1"]), (recs["S1-2"], recs["S2-2"]), (recs["S1-2"], recs["S2-1"])]
+    X = featurizer.build_features(pairs)
+    for i, (a, b) in enumerate(pairs):
+        v = featurizer.name_vectorizer.transform([a["name"], b["name"]])
+        assert abs(X[i, -2] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
+        v = featurizer.address_vectorizer.transform([a["address"], b["address"]])
+        assert abs(X[i, -1] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
+
+    # ids= filter keeps only requested records
+    assert set(run._records_by_id(s2, ids={"S2-2"})) == {"S2-2"}
+
+    gt = pd.DataFrame({"source1_entity_id": ["S1-1", "S1-2"], "matched_entity_ids": ["S2-1", "S2-2"]})
+    clf, featurizer = run._train_classifier_on(s1, s2, make_df([]), gt, max_negatives_per_entity=5, seed=42)
+    candidates = run.block(s1, s2, make_df([]))
+    probs = run.predict_probs(clf, featurizer, candidates, s1, s2, make_df([]))
+    for t in (0.3, 0.5, 0.9):
+        assert run.apply_threshold(probs, t) == run.predict_matches(clf, featurizer, candidates, s1, s2, make_df([]), t)
+
+
 if __name__ == "__main__":
     test_legal_suffix_and_word_order_match_is_a_candidate()
     test_country_mismatch_is_not_a_candidate_even_if_name_identical()
@@ -248,4 +274,5 @@ if __name__ == "__main__":
     test_build_pairs_labeled_caps_negatives_per_entity()
     test_end_to_end_train_and_predict_round_trip()
     test_save_load_model_round_trip_preserves_predictions()
+    test_batched_tfidf_cosine_matches_sklearn_and_probs_match_predictions()
     print("all approach-2 checks passed")
