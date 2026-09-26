@@ -50,9 +50,9 @@ apples-to-apples comparable across the 4 approaches.
 Local validation = macro F_0.5 on a 20% held-out split of train (441,365
 Source-1 entities), via each approach's `--local-validate`.
 
-**Approach 2 (XGBoost on similarity features) is our best so far: 0.6238 at
-threshold 0.90.** Trained on a 200k-entity sample, 1.66M labelled pairs;
-the full validate run takes ~41 min and peaks at ~8.4GB RAM on a 16GB Mac.
+**Approach 2 (XGBoost on similarity features) is our best so far: 0.6274 at
+threshold 0.85** (with exclusive assignment). First local run below: 200k-entity
+training sample, 1.66M labelled pairs, ~41 min and ~8.4GB peak RAM on a 16GB Mac.
 
 | threshold | 0.30 | 0.40 | 0.50 | 0.60 | 0.70 | 0.80 | **0.90** |
 |---|---|---|---|---|---|---|---|
