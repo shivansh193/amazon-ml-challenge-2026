@@ -61,13 +61,33 @@ def find_mount(expected_name: str) -> Path:
     raise FileNotFoundError(f"No mount found for {expected_name!r} under {root}; see tree above")
 
 
+def print_memory(label: str):
+    print(f"\n--- memory at: {label} ---")
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(("MemTotal", "MemFree", "MemAvailable", "SwapTotal")):
+                    print(" ", line.strip())
+    except Exception as e:
+        print("  (could not read /proc/meminfo)", e)
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.used,memory.free",
+                                  "--format=csv"], capture_output=True, text=True, timeout=10)
+        print("  GPU:", result.stdout.strip().replace("\n", " | "))
+    except Exception as e:
+        print("  (could not query nvidia-smi)", e)
+
+
 def main():
     global CODE_SRC, DATA_SRC
+    print_memory("kernel start")
     CODE_SRC = find_mount("amazon-ml-challenge-2026-code")
     DATA_SRC = find_mount("amazon-ml-challenge-2026-data")
 
     unpack_code()
+    print_memory("after unpack_code")
     install_deps()
+    print_memory("after install_deps")
 
     print("\nData dataset contents:")
     for p in sorted(DATA_SRC.rglob("*")):
@@ -86,11 +106,12 @@ def main():
     exit_codes = {}
     for name in ["03_embedding_similarity", "04_finetuned_pair_classifier"]:
         print(f"\n===== running {name} =====")
+        print_memory(f"before {name}")
         out_dir = REPO / "output" / name
         out_dir.mkdir(parents=True, exist_ok=True)
         result = subprocess.run(
             [
-                sys.executable, str(REPO / "approaches" / name / "run.py"),
+                sys.executable, "-u", str(REPO / "approaches" / name / "run.py"),
                 "--dataset-root", str(DATA_SRC),
                 "--local-validate",
             ],
@@ -98,6 +119,7 @@ def main():
         )
         exit_codes[name] = result.returncode
         print(f"===== {name} exit code: {result.returncode} =====")
+        print_memory(f"after {name}")
 
     failed = [n for n, c in exit_codes.items() if c != 0]
     if failed:
