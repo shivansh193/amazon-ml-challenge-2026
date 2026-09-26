@@ -96,7 +96,7 @@ def main():
         p = pool[pool["country"] == country].reset_index(drop=True)
         p_ids = p["entity_id"].to_numpy()
         for vname, text in variants.items():
-            vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=2,
+            vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=1,
                                   max_df=args.max_df, sublinear_tf=True, dtype=np.float32)
             P = vec.fit_transform(text(p))
             Q = vec.transform(text(q))

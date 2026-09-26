@@ -237,6 +237,23 @@ def test_leading_zeros_stripped_from_address_numbers():
     assert normalize_address("0 main st").split()[0] == "0"
 
 
+def test_char_blocking_retrieves_typo_that_word_blocking_misses():
+    """Real noise pattern: "Cfusotm" for "Custom", zero-padded house number.
+    The typo'd record shares only common words with its S1 entity."""
+    import pandas as pd
+    from shared.blocking import block_candidates
+    from shared.char_blocking import char_block_candidates
+
+    cols = ["entity_id", "business_name", "business_address", "country"]
+    s1 = pd.DataFrame([("A", "Richey Custom Express LLC", "4789 Sandra Lane, White Bear Lake, MN", "US")], columns=cols)
+    fillers = [(f"f{i}", f"Express Delivery {i}", "Main Street, St Paul, Minnesota", "US") for i in range(60)]
+    s2 = pd.DataFrame([("r", "Richey Cfusotm Expres LLC", "004789 Sandra Ln, Minnesota", "US")] + fillers, columns=cols)
+    s3 = pd.DataFrame(columns=cols)
+
+    chars = char_block_candidates(s1, s2, s3, max_candidates=1)
+    assert chars["A"] == ["r"], chars
+
+
 def test_reverse_pass_recovers_record_crowded_out_by_forward_cap():
     """Forward ranking for A prefers n1 (shares A's rare name word "widgets");
     the true record r only shares A's address words, which are common on the
@@ -310,6 +327,7 @@ if __name__ == "__main__":
     test_short_digit_address_tokens_join_the_word_pool()
     test_placeholder_tokens_stripped_from_address()
     test_leading_zeros_stripped_from_address_numbers()
+    test_char_blocking_retrieves_typo_that_word_blocking_misses()
     test_reverse_pass_recovers_record_crowded_out_by_forward_cap()
     test_name_address_row_and_series_normalization_agree()
     print("all shared/tests.py checks passed")

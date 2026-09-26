@@ -539,6 +539,7 @@ def local_validate(
 
 
 def main():
+    global block
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset-root", default="dataset")
     ap.add_argument("--split", default="test", choices=["train", "test"])
@@ -593,7 +594,15 @@ def main():
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
     ap.add_argument("--dump-scores", default=None, help="pickle the raw per-pair test scores here")
+    ap.add_argument(
+        "--retrieval", choices=["token", "char"], default="token",
+        help="candidate retrieval: word-token blocking, or char-trigram TF-IDF "
+        "(shared/char_blocking.py, robust to the typo noise that token blocking misses)",
+    )
     args = ap.parse_args()
+    if args.retrieval == "char":
+        from shared.char_blocking import char_block_candidates
+        block = char_block_candidates
 
     use_phonetic = not args.no_phonetic
 

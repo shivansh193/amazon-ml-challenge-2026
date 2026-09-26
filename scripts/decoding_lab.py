@@ -67,6 +67,9 @@ def score_validation(args) -> dict:
     s1_val = s1[s1["entity_id"].isin(val_ids)]
 
     _log(f"blocking {len(s1_train)} train + {len(s1_val)} val entities vs {len(s2) + len(s3)} records")
+    if args.retrieval == "char":
+        from shared.char_blocking import char_block_candidates
+        a2.block = char_block_candidates  # _train_classifier_on uses the module global too
     all_candidates = a2.block(pd.concat([s1_train, s1_val], ignore_index=True), s2, s3)
     candidates = {k: all_candidates[k] for k in s1_val["entity_id"]}
 
@@ -144,6 +147,7 @@ def main():
     ap.add_argument("--max-train-entities", type=int, default=60_000)
     ap.add_argument("--val-sample", type=int, default=60_000)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--retrieval", choices=["token", "char"], default="token")
     ap.add_argument("--r0-threshold", type=float, default=0.85)
     ap.add_argument("--thresholds", type=float, nargs="+", default=[0.7, 0.8, 0.85, 0.9, 0.95])
     ap.add_argument("--margins", type=float, nargs="+", default=[0.0, 0.02, 0.05, 0.1, 0.2, 0.3])
