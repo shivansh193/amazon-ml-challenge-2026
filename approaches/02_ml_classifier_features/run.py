@@ -535,7 +535,7 @@ def main():
     if args.local_validate:
         local_validate(
             args.dataset_root,
-            thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            thresholds=[0.3, 0.5, 0.7, 0.8, 0.85, 0.9, 0.92, 0.95, 0.97, 0.99],
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
