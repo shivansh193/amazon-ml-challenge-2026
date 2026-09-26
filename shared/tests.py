@@ -113,6 +113,19 @@ def test_capped_join_chunking_matches_single_pass():
     assert as_set(chunked) == as_set(whole), (len(chunked), len(whole))
 
 
+def test_exclusive_assignment_keeps_each_record_under_its_best_s1():
+    from shared.submission import exclusive_assignment
+
+    scored = {
+        "A": [("x", 0.9), ("y", 0.4)],
+        "B": [("x", 0.7), ("z", 0.8)],
+        "C": [("y", 0.6)],
+    }
+    out = exclusive_assignment(scored)
+    assert out == {"A": [("x", 0.9)], "B": [("z", 0.8)], "C": [("y", 0.6)]}, out
+    assert exclusive_assignment({}) == {}
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
@@ -120,4 +133,5 @@ if __name__ == "__main__":
     test_soundex()
     test_read_id_map_and_merge_round_trip()
     test_capped_join_chunking_matches_single_pass()
+    test_exclusive_assignment_keeps_each_record_under_its_best_s1()
     print("all shared/tests.py checks passed")

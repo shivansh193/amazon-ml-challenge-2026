@@ -79,7 +79,7 @@ from shared.blocking import (  # noqa: E402
 )
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
-from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
+from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
 
 DEFAULT_MODEL_NAME = "distilbert-base-uncased"
 DEFAULT_MAX_LENGTH = 64
@@ -513,11 +513,11 @@ def local_validate(
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
     scored = predict_probs(model, tokenizer, candidates, s1_val, s2, s3)
+    exclusive = exclusive_assignment(scored)
     for threshold in thresholds:
-        matches = apply_threshold(scored, threshold)
-        predictions = {sid: set(v) for sid, v in matches.items()}
-        score = macro_f_beta(predictions, truth_val)
-        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
+        score = macro_f_beta({sid: set(v) for sid, v in apply_threshold(scored, threshold).items()}, truth_val)
+        score_x = macro_f_beta({sid: set(v) for sid, v in apply_threshold(exclusive, threshold).items()}, truth_val)
+        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}  exclusive={score_x:.4f}")
 
 
 def main():
@@ -557,6 +557,10 @@ def main():
         "--extra-candidates", nargs="*", default=None,
         help="union one or more external candidate_pairs.tsv files (e.g. from "
         "approach 03's embedding retrieval) into this approach's blocked candidates",
+    )
+    ap.add_argument(
+        "--no-exclusive", action="store_true",
+        help="don't restrict each S2/S3 record to its single best-scoring S1 entity",
     )
     ap.add_argument(
         "--local-validate", action="store_true",
@@ -603,9 +607,8 @@ def main():
         use_phonetic=use_phonetic,
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
-    matches = predict_matches(
-        model, tokenizer, candidates, s1, s2, s3, args.threshold, batch_size=args.batch_size,
-    )
+    scored = predict_probs(model, tokenizer, candidates, s1, s2, s3)
+    matches = apply_threshold(scored if args.no_exclusive else exclusive_assignment(scored), args.threshold)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
