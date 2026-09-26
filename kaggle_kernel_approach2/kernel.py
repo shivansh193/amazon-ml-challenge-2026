@@ -30,7 +30,8 @@ def main():
         shutil.rmtree(REPO)
     shutil.copytree(code, REPO)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rapidfuzz"], check=True)
-    subprocess.run(["nvidia-smi", "-L"])
+    if shutil.which("nvidia-smi"):
+        subprocess.run(["nvidia-smi", "-L"])
     subprocess.run(["grep", "-E", "MemTotal|MemAvailable", "/proc/meminfo"])
 
     run = [sys.executable, "-u", "approaches/02_ml_classifier_features/run.py", "--dataset-root", str(data)]
