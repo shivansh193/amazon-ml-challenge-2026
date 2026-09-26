@@ -34,7 +34,6 @@ from pathlib import Path
 import numpy as np
 from rapidfuzz import fuzz
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 from xgboost import XGBClassifier
 
 import joblib
@@ -53,6 +52,10 @@ from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
 from shared.text_utils import normalize_address, normalize_name, tokenize  # noqa: E402
+
+# TF-IDF IDF stats from a random sample; fitting char n-grams on all ~12M
+# records needs far more RAM than a 16GB machine has, for no real gain.
+TFIDF_FIT_SAMPLE = 200_000
 
 FEATURE_NAMES = [
     "name_token_sort_ratio",
@@ -90,7 +93,11 @@ def _normalize_record(row) -> dict:
     }
 
 
-def _records_by_id(df) -> dict[str, dict]:
+def _records_by_id(df, ids=None) -> dict[str, dict]:
+    """Normalized record dicts, optionally only for `ids` -- building these for
+    the full ~10M-row pool costs >10GB, so callers pass just what they use."""
+    if ids is not None:
+        df = df[df["entity_id"].isin(ids)]
     return {row.entity_id: _normalize_record(row) for row in df.itertuples(index=False)}
 
 
@@ -120,14 +127,16 @@ class Featurizer:
         self._fitted = True
         return self
 
-    def _tfidf_cosine(self, vectorizer, text_a: str, text_b: str) -> float:
-        vecs = vectorizer.transform([text_a, text_b])
-        if vecs.nnz == 0:
-            return 0.0
-        sim = cosine_similarity(vecs[0], vecs[1])
-        return float(sim[0, 0])
+    @staticmethod
+    def _tfidf_cosine(vectorizer, texts_a: list[str], texts_b: list[str]) -> np.ndarray:
+        # rows are L2-normalized by TfidfVectorizer, so cosine = row-wise dot
+        a, b = vectorizer.transform(texts_a), vectorizer.transform(texts_b)
+        return np.asarray(a.multiply(b).sum(axis=1)).ravel()
 
     def featurize_pair(self, record_a: dict, record_b: dict) -> list[float]:
+        return self.build_features([(record_a, record_b)])[0].tolist()
+
+    def _base_features(self, record_a: dict, record_b: dict) -> list[float]:
         name_a, name_b = record_a["name"], record_b["name"]
         addr_a, addr_b = record_a["address"], record_b["address"]
 
@@ -159,14 +168,17 @@ class Featurizer:
             country_match,
             name_len_diff,
             address_len_diff,
-            self._tfidf_cosine(self.name_vectorizer, name_a, name_b),
-            self._tfidf_cosine(self.address_vectorizer, addr_a, addr_b),
         ]
 
     def build_features(self, pairs: list[tuple[dict, dict]]) -> np.ndarray:
         if not pairs:
             return np.zeros((0, len(FEATURE_NAMES)))
-        return np.array([self.featurize_pair(a, b) for a, b in pairs])
+        base = np.array([self._base_features(a, b) for a, b in pairs])
+        name_cos = self._tfidf_cosine(self.name_vectorizer, [a["name"] for a, _ in pairs], [b["name"] for _, b in pairs])
+        addr_cos = self._tfidf_cosine(
+            self.address_vectorizer, [a["address"] for a, _ in pairs], [b["address"] for _, b in pairs],
+        )
+        return np.column_stack([base, name_cos, addr_cos])
 
 
 def build_pairs_labeled(
@@ -290,13 +302,14 @@ def _train_classifier_on(
     max_candidates: int = DEFAULT_MAX_CANDIDATES, max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO, use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 200_000,
 ):
+    # ponytail: fixed entity sample keeps training to minutes on a 16GB box;
+    # raise max_train_entities if a bigger machine wants more training data.
+    if len(gt) > max_train_entities:
+        gt = gt.sample(n=max_train_entities, random_state=seed)
+        s1 = s1[s1["entity_id"].isin(set(gt["source1_entity_id"]))]
     truth = ground_truth_to_dict(gt)
-
-    s1_records = _records_by_id(s1)
-    s2_records = _records_by_id(s2)
-    s3_records = _records_by_id(s3)
-    other_records = {**s2_records, **s3_records}
 
     candidates = block(
         s1, s2, s3, max_candidates=max_candidates,
@@ -305,8 +318,14 @@ def _train_classifier_on(
     )
     candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
+    needed = {cid for ids in candidates.values() for cid in ids} | {m for ids in truth.values() for m in ids}
+    s1_records = _records_by_id(s1)
+    other_records = {**_records_by_id(s2, needed), **_records_by_id(s3, needed)}
+
     featurizer = Featurizer()
     all_records = list(s1_records.values()) + list(other_records.values())
+    if len(all_records) > TFIDF_FIT_SAMPLE:
+        all_records = random.Random(seed).sample(all_records, TFIDF_FIT_SAMPLE)
     featurizer.fit(all_records)
 
     pairs, labels = build_pairs_labeled(
@@ -333,41 +352,49 @@ def _train_classifier_on(
     return clf, featurizer
 
 
+def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_size: int = 500_000):
+    """Score every blocked candidate pair once.
+
+    Return dict[s1_entity_id, list[(candidate_id, probability)]].
+    """
+    needed = {cid for ids in candidates.values() for cid in ids}
+    s1_records = _records_by_id(s1, set(candidates))
+    other_records = {**_records_by_id(s2, needed), **_records_by_id(s3, needed)}
+
+    keys, pairs = [], []
+    for s1_id, cand_ids in candidates.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None:
+            continue
+        for cid in cand_ids:
+            rec_b = other_records.get(cid)
+            if rec_b is not None:
+                keys.append((s1_id, cid))
+                pairs.append((rec_a, rec_b))
+
+    scored: dict[str, list[tuple[str, float]]] = {}
+    for start in range(0, len(pairs), batch_size):
+        probs = clf.predict_proba(featurizer.build_features(pairs[start:start + batch_size]))[:, 1]
+        for (s1_id, cid), p in zip(keys[start:start + batch_size], probs):
+            scored.setdefault(s1_id, []).append((cid, float(p)))
+    return scored
+
+
+def apply_threshold(scored: dict[str, list[tuple[str, float]]], threshold: float) -> dict[str, list[str]]:
+    matches: dict[str, list[str]] = {}
+    for s1_id, pair_scores in scored.items():
+        kept = [cid for cid, p in pair_scores if p >= threshold]
+        if kept:
+            matches[s1_id] = kept
+    return matches
+
+
 def predict_matches(clf, featurizer: Featurizer, candidates, s1, s2, s3, threshold: float):
-    """Score every blocked candidate pair with the trained classifier, keep
-    those with predicted probability >= threshold as matches.
+    """Keep blocked candidates with predicted probability >= threshold.
 
     Return dict[s1_entity_id, list[matched_entity_id]].
     """
-    s1_records = _records_by_id(s1)
-    other_records = {**_records_by_id(s2), **_records_by_id(s3)}
-
-    matches: dict[str, list[str]] = {}
-    for s1_id, cand_ids in candidates.items():
-        rec_a = s1_records.get(s1_id)
-        if rec_a is None or not cand_ids:
-            continue
-
-        pairs = []
-        valid_cand_ids = []
-        for cid in cand_ids:
-            rec_b = other_records.get(cid)
-            if rec_b is None:
-                continue
-            pairs.append((rec_a, rec_b))
-            valid_cand_ids.append(cid)
-
-        if not pairs:
-            continue
-
-        X = featurizer.build_features(pairs)
-        probs = clf.predict_proba(X)[:, 1]
-
-        kept = [cid for cid, p in zip(valid_cand_ids, probs) if p >= threshold]
-        if kept:
-            matches[s1_id] = kept
-
-    return matches
+    return apply_threshold(predict_probs(clf, featurizer, candidates, s1, s2, s3), threshold)
 
 
 def local_validate(
@@ -423,8 +450,9 @@ def local_validate(
     print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
+    scored = predict_probs(clf, featurizer, candidates, s1_val, s2, s3)
     for threshold in thresholds:
-        matches = predict_matches(clf, featurizer, candidates, s1_val, s2, s3, threshold)
+        matches = apply_threshold(scored, threshold)
         predictions = {sid: set(v) for sid, v in matches.items()}
         score = macro_f_beta(predictions, truth_val)
         print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
