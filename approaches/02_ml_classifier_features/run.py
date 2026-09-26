@@ -498,7 +498,11 @@ def main():
     ap.add_argument("--dataset-root", default="dataset")
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
-    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--threshold", type=float, nargs="+", default=[0.9],
+        help="first value -> matching_results.tsv; extra values also written as "
+        "matching_results_<t>.tsv from the same scoring pass (0.9 best on local val)",
+    )
     ap.add_argument("--max-negatives-per-entity", type=int, default=5,
         help="cap on sampled negative candidates per source1 entity during training")
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
@@ -576,15 +580,18 @@ def main():
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(clf, featurizer, candidates, s1, s2, s3)
-    matches = apply_threshold(scored if args.no_exclusive else exclusive_assignment(scored), args.threshold)
+    if not args.no_exclusive:
+        scored = exclusive_assignment(scored)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
-    write_matching_results(out_dir / "matching_results.tsv", matches, all_s1_ids)
-
-    n_matched = sum(1 for v in matches.values() if v)
-    print(f"{n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match")
-    print(f"Wrote {out_dir / 'matching_results.tsv'} and {out_dir / 'candidate_pairs.tsv'}")
+    for i, threshold in enumerate(args.threshold):
+        matches = apply_threshold(scored, threshold)
+        name = "matching_results.tsv" if i == 0 else f"matching_results_{threshold}.tsv"
+        write_matching_results(out_dir / name, matches, all_s1_ids)
+        n_matched = sum(1 for v in matches.values() if v)
+        print(f"threshold={threshold}: {n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match -> {out_dir / name}")
+    print(f"Wrote {out_dir / 'candidate_pairs.tsv'}")
 
 
 if __name__ == "__main__":

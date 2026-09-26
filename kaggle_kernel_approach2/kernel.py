@@ -10,6 +10,8 @@ from pathlib import Path
 
 REPO = Path("/kaggle/working/repo")
 MAX_TRAIN_ENTITIES = "500000"
+# "validate" = held-out F_0.5 sweep on train; "submit" = write test outputs + run the validator
+MODE = "validate"
 
 
 def find_dir(marker: str) -> Path:
@@ -31,13 +33,17 @@ def main():
     subprocess.run(["nvidia-smi", "-L"])
     subprocess.run(["grep", "-E", "MemTotal|MemAvailable", "/proc/meminfo"])
 
-    result = subprocess.run(
-        [sys.executable, "-u", "approaches/02_ml_classifier_features/run.py",
-         "--dataset-root", str(data), "--local-validate",
-         "--max-train-entities", MAX_TRAIN_ENTITIES],
-        cwd=REPO,
-    )
-    sys.exit(result.returncode)
+    run = [sys.executable, "-u", "approaches/02_ml_classifier_features/run.py", "--dataset-root", str(data)]
+    if MODE == "validate":
+        sys.exit(subprocess.run(run + ["--local-validate", "--max-train-entities", MAX_TRAIN_ENTITIES], cwd=REPO).returncode)
+
+    out = Path("/kaggle/working/output")
+    subprocess.run(run + ["--split", "test", "--output-dir", str(out), "--threshold", "0.9", "0.7",
+                          "--max-train-entities", MAX_TRAIN_ENTITIES], cwd=REPO, check=True)
+    for matching in sorted(out.glob("matching_results*.tsv")):
+        print(f"validating {matching.name}", flush=True)
+        subprocess.run([sys.executable, "utils/validate_submission.py", "--matching", str(matching),
+                        "--candidate", str(out / "candidate_pairs.tsv"), "--test-dir", str(data / "test")], cwd=REPO)
 
 
 if __name__ == "__main__":
