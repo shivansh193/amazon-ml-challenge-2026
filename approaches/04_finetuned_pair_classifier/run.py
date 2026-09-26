@@ -267,6 +267,7 @@ def train_model(
     seed: int = 42,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 20_000,
 ):
     """Build training pairs from train_ground_truth.tsv, fine-tune a small
     encoder classifier. Returns (model_or_fallback, tokenizer_or_None)."""
@@ -275,7 +276,7 @@ def train_model(
     return _train_model_on(
         s1, s2, s3, gt, model_name, max_negatives_per_entity, max_candidates,
         max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed, use_phonetic,
-        extra_candidates,
+        extra_candidates, max_train_entities=max_train_entities,
     )
 
 
@@ -538,6 +539,10 @@ def main():
         help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
     )
     ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--max-train-entities", type=int, default=20_000,
+        help="S1 entities sampled for fine-tuning (raise on a real GPU)")
+    ap.add_argument("--max-val-entities", type=int, default=50_000,
+        help="--local-validate only: random val entities scored (cross-encoder scoring is the slow part)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--learning-rate", type=float, default=2e-5)
     ap.add_argument(
@@ -578,7 +583,8 @@ def main():
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio,
-            epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+            epochs=args.epochs, max_train_entities=args.max_train_entities,
+            max_val_entities=args.max_val_entities, batch_size=args.batch_size, lr=args.learning_rate,
             use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
         )
         return
@@ -593,6 +599,7 @@ def main():
             max_token_df_ratio=args.max_token_df_ratio,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
             use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         if args.save_model:
             save_model(args.save_model, model, tokenizer)
