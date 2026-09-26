@@ -229,6 +229,22 @@ def test_end_to_end_train_and_predict_round_trip():
     assert np.all((probs >= 0) & (probs <= 1))
 
 
+def test_score_pairs_keeps_input_order_when_batching_by_length():
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(run.DEFAULT_MODEL_NAME)
+    model = AutoModelForSequenceClassification.from_pretrained(run.DEFAULT_MODEL_NAME, num_labels=2)
+    rec = lambda name, addr: {"name": name, "address": addr, "country": "us"}
+    pairs = [
+        (rec("a", "1"), rec("b", "2")),
+        (rec("acme corporation international holdings", "12 main road springfield"), rec("acme corp", "12 main rd")),
+        (rec("zephyr", ""), rec("zephyr bakery and cafe on the corner", "900 nowhere avenue")),
+    ]
+    together = run.score_pairs(model, tokenizer, pairs, batch_size=2)
+    one_by_one = np.concatenate([run.score_pairs(model, tokenizer, [p], batch_size=1) for p in pairs])
+    assert np.allclose(together, one_by_one, atol=1e-4), (together, one_by_one)
+
+
 if __name__ == "__main__":
     test_legal_suffix_and_word_order_match_is_a_candidate()
     test_dba_name_but_matching_building_number_is_at_least_a_candidate()
@@ -240,4 +256,5 @@ if __name__ == "__main__":
     test_predict_matches_shape_against_fake_model()
     test_save_load_constant_fallback_preserves_predictions()
     test_end_to_end_train_and_predict_round_trip()
+    test_score_pairs_keeps_input_order_when_batching_by_length()
     print("all approach-4 checks passed")
