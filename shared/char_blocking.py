@@ -69,7 +69,10 @@ def _char_topk(q_texts, p_texts, p_ids, k, max_df):
     vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=1,
                           max_df=max(int(max_df * len(p_texts)), 50), sublinear_tf=True,
                           dtype=np.float32)
-    P = vec.fit_transform(p_texts)
+    try:
+        P = vec.fit_transform(p_texts)
+    except ValueError:  # empty pool, or every text empty: nothing to retrieve
+        return [[] for _ in range(len(q_texts))]
     Q = vec.transform(q_texts)
     return [list(p_ids[cols]) for cols in topn(Q, P.T.tocsr(), k)]
 

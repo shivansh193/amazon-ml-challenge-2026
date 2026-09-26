@@ -27,6 +27,7 @@ lands (see local_validate() below):
     python approaches/02_ml_classifier_features/run.py --local-validate
 """
 import argparse
+import re
 import random
 import shutil
 import sys
@@ -82,6 +83,10 @@ FEATURE_NAMES = [
     "name_tfidf_cosine",
     "address_tfidf_cosine",
     "address_missing",
+    "house_number_match",
+    "number_jaccard",
+    "name_partial_ratio",
+    "address_ratio",
 ]
 
 
@@ -89,6 +94,23 @@ def _digit_tokens(address: str) -> list[str]:
     """Numeric tokens (PIN codes, building/house numbers) length >= 4 --
     strong signal when present, absent when the address lacks them."""
     return [tok for tok in address.split() if tok.isdigit() and len(tok) >= 4]
+
+
+_NUMBER_RE = re.compile(r"\d+")
+
+
+def _number_features(addr_a: str, addr_b: str) -> tuple[float, float]:
+    """House-number match and all-number Jaccard, any length. digit_overlap
+    above only counts 4+ digit tokens, so house numbers like 260/480/811 --
+    the address part that survives this dataset's noise best -- were
+    invisible: a validation pair with an identical "260 Forest Trail" scored
+    0.31. 0.5 means unknown (a side has no number, e.g. an empty address)."""
+    na = [n.lstrip("0") or "0" for n in _NUMBER_RE.findall(addr_a)]
+    nb = [n.lstrip("0") or "0" for n in _NUMBER_RE.findall(addr_b)]
+    if not na or not nb:
+        return 0.5, 0.5
+    sa, sb = set(na), set(nb)
+    return float(na[0] == nb[0]), len(sa & sb) / len(sa | sb)
 
 
 def _normalize_record(row) -> dict:
@@ -194,6 +216,9 @@ class Featurizer:
             # model reads "missing" as "total mismatch" and a perfect name
             # match scores 0.54 (seen on real validation pairs)
             np.array([float(not a or not b) for a, b in zip(addrs_a, addrs_b)]),
+            np.array([_number_features(a, b) for a, b in zip(addrs_a, addrs_b)]).reshape(-1, 2),
+            fz(fuzz.partial_ratio, names_a, names_b),
+            fz(fuzz.ratio, addrs_a, addrs_b),
         ])
 
 
@@ -378,7 +403,9 @@ def _train_classifier_on(
         return _ConstantClassifier(constant_label), featurizer
 
     clf = XGBClassifier(
-        n_estimators=200, max_depth=4, learning_rate=0.1,
+        # 1000 trees at depth 8 measured +0.006 F_0.5 over 200 at depth 4 on
+        # char-retrieved validation candidates (0.8853 vs 0.8796)
+        n_estimators=1000, max_depth=8, learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
         eval_metric="logloss", random_state=seed,
         device="cuda" if shutil.which("nvidia-smi") else "cpu",
     )
