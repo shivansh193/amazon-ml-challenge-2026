@@ -40,6 +40,31 @@ partial/sort, source flag: all within +/-0.001).
 **Ceiling:** a perfect scorer on the v1 top-20 candidates scores 0.938
 (oracle). Past that, gains must come from retrieval.
 
+## Problem-statement items checked at 05:30 (full statement re-read)
+
+- **France is 15% of test Source-1 (259,452 / 1,732,544) and absent from
+  train.** Country is an open set: no country-specific rules for France.
+  Fixed: US/Indian state codes now apply only to their own country (they
+  were rewriting French "DE LA" into "delaware louisiana"), and "N°19" keeps
+  its number. Leave-one-country-out (approach 2, same features): an unseen
+  country costs 0.022-0.064 F_0.5, so expect France below validation.
+- **India is the weak country: 0.83 vs 0.92 for the US, and 47% of test.**
+  India-focused fixes likely pay the most.
+- **Final ranking uses the PRIVATE leaderboard** (public is a subset). Pick
+  by validation; don't tune many knobs on the public score.
+- **Smaller candidate sets rank higher**, and `candidate_pairs.tsv` must be
+  exactly what the model scores. Cascade measured: approach 2's top-8 of 20
+  keeps oracle 0.9363 vs 0.9371 (top-10: 0.9367), a 60% smaller candidate
+  file and ~2.5x less approach-4 scoring. **Final architecture: wide
+  multi-pass char retrieval -> approach 2 prunes to top-10 -> approach 4
+  scores -> exclusive + threshold.** Write the pruned list as
+  `candidate_pairs.tsv`.
+- **Final zip package** (output/, code/business_entity_resolution/src +
+  README + pinned requirements, filled Documentation_template.md) is not
+  started; top teams' packages are audited. Budget 1-2 hours.
+- Licenses: DistilBERT (Apache 2.0), XGBoost (Apache 2.0) fit the rule.
+  anyascii is an offline transliteration table, not an external lookup.
+
 ## Runs in flight (Kaggle account `shivanshkalra`)
 
 | Kernel | Produces | Use |
