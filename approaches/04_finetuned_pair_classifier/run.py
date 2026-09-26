@@ -132,10 +132,23 @@ def build_pairs_labeled(
             pairs.append((rec_a, rec_b))
             labels.append(1)
 
+        # block_candidates() already returns candidates sorted by blocking
+        # relevance (highest IDF-weighted score first) -- the top-ranked
+        # NON-matches are the hard negatives: records that share enough
+        # signal with the true match to rank highly, but are a different
+        # business. Shuffling before sampling throws that ordering away and
+        # dilutes training with mostly-easy negatives instead of the sharp
+        # precision boundary F_0.5 actually needs. Keep most of the budget
+        # on the hardest (highest-ranked) non-matches; fill the remainder
+        # with a random sample of the rest for diversity.
         cand_ids = candidates.get(s1_id, [])
         negative_pool = [cid for cid in cand_ids if cid not in matched_ids]
-        rng.shuffle(negative_pool)
-        for cid in negative_pool[:max_negatives_per_entity]:
+        n_hard = max(1, (max_negatives_per_entity * 3) // 5) if negative_pool else 0
+        hard_negatives = negative_pool[:n_hard]
+        rest = negative_pool[n_hard:]
+        rng.shuffle(rest)
+        selected = hard_negatives + rest[:max(0, max_negatives_per_entity - len(hard_negatives))]
+        for cid in selected:
             rec_b = other_records.get(cid)
             if rec_b is None:
                 continue

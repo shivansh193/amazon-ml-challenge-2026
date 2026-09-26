@@ -147,6 +147,31 @@ def test_build_pairs_labeled_caps_negatives_per_entity():
     assert n_negatives == 3, n_negatives
 
 
+def test_build_pairs_labeled_prefers_top_ranked_hard_negatives():
+    """block_candidates() returns candidates pre-sorted by blocking relevance
+    (highest IDF-weighted score first) -- negative sampling should keep most
+    of its budget on those top-ranked non-matches (the hardest, most
+    confusable ones), not a uniform random sample across the whole candidate
+    list. A uniform shuffle would dilute training with mostly-easy negatives
+    instead of the sharp precision boundary F_0.5 actually needs.
+    """
+    s1_records = {"S1-1": {"name": "acme corp", "address": "0 main rd", "country": "us"}}
+    other_records = {
+        f"S2-{i}": {"name": "other", "address": f"{i} elsewhere", "country": "us"}
+        for i in range(20)
+    }
+    candidates = {"S1-1": [f"S2-{i}" for i in range(20)]}  # pre-sorted: S2-0 hardest ... S2-19 weakest
+    truth = {"S1-1": set()}  # singleton -- every candidate is a negative
+
+    pairs, labels = run.build_pairs_labeled(
+        candidates, truth, s1_records, other_records, max_negatives_per_entity=5, seed=1,
+    )
+    assert all(l == 0 for l in labels)
+    selected_indices = [int(rec_b["address"].split()[0]) for _, rec_b in pairs]
+    hard_count = sum(1 for idx in selected_indices if idx < 5)
+    assert hard_count >= 3, (selected_indices, hard_count)
+
+
 def test_end_to_end_train_and_predict_round_trip():
     """Train a tiny classifier on synthetic ground truth end-to-end and
     confirm it doesn't crash and produces a sane output shape."""
@@ -283,6 +308,7 @@ if __name__ == "__main__":
     test_country_mismatch_feature_is_zero()
     test_build_pairs_labeled_includes_ground_truth_positive_even_if_unblocked()
     test_build_pairs_labeled_caps_negatives_per_entity()
+    test_build_pairs_labeled_prefers_top_ranked_hard_negatives()
     test_end_to_end_train_and_predict_round_trip()
     test_save_load_model_round_trip_preserves_predictions()
     test_batched_tfidf_cosine_matches_sklearn_and_probs_match_predictions()

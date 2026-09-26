@@ -117,6 +117,33 @@ def test_build_pairs_labeled_caps_negatives_per_entity():
     assert n_negatives == 3, n_negatives
 
 
+def test_build_pairs_labeled_prefers_top_ranked_hard_negatives():
+    """block_candidates() returns candidates pre-sorted by blocking relevance
+    (highest IDF-weighted score first) -- negative sampling should keep most
+    of its budget on those top-ranked non-matches (the hardest, most
+    confusable ones), not a uniform random sample across the whole candidate
+    list. A uniform shuffle would dilute training with mostly-easy negatives
+    instead of the sharp precision boundary F_0.5 actually needs.
+    """
+    s1_records = {"S1-1": {"name": "acme corp", "address": "0 main rd", "country": "us"}}
+    # index encoded in the address so we can identify which candidates got
+    # selected after build_pairs_labeled hands back (record_a, record_b) dicts
+    other_records = {
+        f"S2-{i}": {"name": "other", "address": f"{i} elsewhere", "country": "us"}
+        for i in range(20)
+    }
+    candidates = {"S1-1": [f"S2-{i}" for i in range(20)]}  # pre-sorted: S2-0 hardest ... S2-19 weakest
+    truth = {"S1-1": set()}  # singleton -- every candidate is a negative
+
+    pairs, labels = run.build_pairs_labeled(
+        candidates, truth, s1_records, other_records, max_negatives_per_entity=5, seed=1,
+    )
+    assert all(l == 0 for l in labels)
+    selected_indices = [int(rec_b["address"].split()[0]) for _, rec_b in pairs]
+    hard_count = sum(1 for idx in selected_indices if idx < 5)
+    assert hard_count >= 3, (selected_indices, hard_count)
+
+
 def test_constant_pair_classifier_fallback_predicts_observed_label():
     fallback = run._ConstantPairClassifier(constant_label=1)
     pairs = [({"name": "a", "address": "b", "country": "c"}, {"name": "d", "address": "e", "country": "f"})] * 4
@@ -252,6 +279,7 @@ if __name__ == "__main__":
     test_build_pair_text_serializes_name_address_country()
     test_build_pairs_labeled_includes_ground_truth_positive_even_if_unblocked()
     test_build_pairs_labeled_caps_negatives_per_entity()
+    test_build_pairs_labeled_prefers_top_ranked_hard_negatives()
     test_constant_pair_classifier_fallback_predicts_observed_label()
     test_predict_matches_shape_against_fake_model()
     test_save_load_constant_fallback_preserves_predictions()
