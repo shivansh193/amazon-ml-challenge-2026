@@ -28,6 +28,7 @@ lands (see local_validate() below):
 """
 import argparse
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -35,6 +36,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
+from rapidfuzz.process import cpdist
 from sklearn.feature_extraction.text import TfidfVectorizer
 from xgboost import XGBClassifier
 
@@ -165,28 +167,28 @@ class Featurizer:
         max_addr_len = max(len(addr_a), len(addr_b), 1)
         address_len_diff = abs(len(addr_a) - len(addr_b)) / max_addr_len
 
-        return [
-            fuzz.token_sort_ratio(name_a, name_b) / 100,
-            fuzz.token_set_ratio(name_a, name_b) / 100,
-            fuzz.ratio(name_a, name_b) / 100,
-            name_jaccard,
-            address_jaccard,
-            fuzz.token_set_ratio(addr_a, addr_b) / 100,
-            digit_overlap,
-            country_match,
-            name_len_diff,
-            address_len_diff,
-        ]
+        return [name_jaccard, address_jaccard, digit_overlap, country_match, name_len_diff, address_len_diff]
 
     def build_features(self, pairs: list[tuple[dict, dict]]) -> np.ndarray:
         if not pairs:
             return np.zeros((0, len(FEATURE_NAMES)))
+        names_a, names_b = [a["name"] for a, _ in pairs], [b["name"] for _, b in pairs]
+        addrs_a, addrs_b = [a["address"] for a, _ in pairs], [b["address"] for _, b in pairs]
+
+        def fz(scorer, xa, xb):  # element-wise pairs, multi-threaded in C++
+            return cpdist(xa, xb, scorer=scorer, workers=-1, dtype=np.float64) / 100
+
         base = np.array([self._base_features(a, b) for a, b in pairs])
-        name_cos = self._tfidf_cosine(self.name_vectorizer, [a["name"] for a, _ in pairs], [b["name"] for _, b in pairs])
-        addr_cos = self._tfidf_cosine(
-            self.address_vectorizer, [a["address"] for a, _ in pairs], [b["address"] for _, b in pairs],
-        )
-        return np.column_stack([base, name_cos, addr_cos])
+        return np.column_stack([
+            fz(fuzz.token_sort_ratio, names_a, names_b),
+            fz(fuzz.token_set_ratio, names_a, names_b),
+            fz(fuzz.ratio, names_a, names_b),
+            base[:, 0], base[:, 1],
+            fz(fuzz.token_set_ratio, addrs_a, addrs_b),
+            base[:, 2:],
+            self._tfidf_cosine(self.name_vectorizer, names_a, names_b),
+            self._tfidf_cosine(self.address_vectorizer, addrs_a, addrs_b),
+        ])
 
 
 def build_pairs_labeled(
@@ -294,6 +296,7 @@ def train_classifier(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 200_000,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
@@ -301,7 +304,7 @@ def train_classifier(
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_classifier_on(
         s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df,
-        max_token_df_ratio, use_phonetic, extra_candidates,
+        max_token_df_ratio, use_phonetic, extra_candidates, max_train_entities=max_train_entities,
     )
 
 
@@ -358,6 +361,7 @@ def _train_classifier_on(
     clf = XGBClassifier(
         n_estimators=200, max_depth=4, learning_rate=0.1,
         eval_metric="logloss", random_state=seed,
+        device="cuda" if shutil.which("nvidia-smi") else "cpu",
     )
     clf.fit(X, y)
 
@@ -521,6 +525,10 @@ def main():
         "approach 03's embedding retrieval) into this approach's blocked candidates",
     )
     ap.add_argument(
+        "--max-train-entities", type=int, default=200_000,
+        help="S1 entities sampled for training (raise on a big-RAM box, e.g. Kaggle)",
+    )
+    ap.add_argument(
         "--no-exclusive", action="store_true",
         help="don't restrict each S2/S3 record to its single best-scoring S1 entity",
     )
@@ -540,6 +548,7 @@ def main():
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
             extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         return
 
@@ -551,6 +560,7 @@ def main():
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
             extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         if args.save_model:
             save_model(args.save_model, clf, featurizer)
