@@ -91,13 +91,14 @@ def _digit_tokens(address: str) -> list[str]:
 
 
 def _normalize_record(row) -> dict:
+    country = row.country.strip().lower()
     norm_name = normalize_name(row.business_name)
-    norm_addr = normalize_address(row.business_address)
+    norm_addr = normalize_address(row.business_address, country)
     return {
         "entity_id": row.entity_id,
         "name": norm_name,
         "address": norm_addr,
-        "country": row.country.strip().lower(),
+        "country": country,
     }
 
 

@@ -88,9 +88,10 @@ DEFAULT_BATCH_SIZE = 256
 
 def build_text(business_name: str, business_address: str, country: str) -> str:
     """Row-level embedding input text: normalized name + address + country."""
+    country = country.strip().lower()
     name = normalize_name(business_name)
-    address = normalize_address(business_address)
-    return f"{name} ; {address} ; {country.strip().lower()}"
+    address = normalize_address(business_address, country)
+    return f"{name} ; {address} ; {country}"
 
 
 def build_texts_for_df(df: pd.DataFrame) -> list[str]:
@@ -100,9 +101,9 @@ def build_texts_for_df(df: pd.DataFrame) -> list[str]:
     """
     if df.empty:
         return []
-    names = normalize_name_series(df["business_name"])
-    addresses = normalize_address_series(df["business_address"])
     countries = df["country"].str.strip().str.lower()
+    names = normalize_name_series(df["business_name"])
+    addresses = normalize_address_series(df["business_address"], countries)
     return (names + " ; " + addresses + " ; " + countries).tolist()
 
 

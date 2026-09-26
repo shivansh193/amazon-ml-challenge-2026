@@ -8,7 +8,17 @@ from pathlib import Path
 
 from shared.eval import f_beta_for_entity, macro_f_beta
 from shared.submission import write_matching_results
-from shared.text_utils import soundex
+from shared.text_utils import (
+    deleetify_variants,
+    domain_name_matches,
+    geo_agreement,
+    normalize_address,
+    normalize_address_series,
+    normalize_name,
+    normalize_name_series,
+    soundex,
+    strip_domain_style,
+)
 
 
 def test_f_beta_for_entity():
@@ -126,6 +136,126 @@ def test_exclusive_assignment_keeps_each_record_under_its_best_s1():
     assert exclusive_assignment({}) == {}
 
 
+def test_state_abbreviation_expansion_matches_spelled_out():
+    """docs/DATA_PATTERNS_REPORT.md #1."""
+    a = normalize_address("2932 Cornwall Road, Unit APARTMENT 2, Dundalk, MD", "us")
+    b = normalize_address("Cornwall Road, Unit Apartment 2, Dundalk, Maryland", "us")
+    assert "maryland" in a.split() and "maryland" in b.split(), (a, b)
+    a = normalize_address("Pl.no. 32, Krishnagiri, Dharmapuri, UP", "india")
+    b = normalize_address("Pl.No. 32, Krishnagiri, Dharmapuri, Uttar Pradesh", "india")
+    assert a == b, (a, b)
+
+
+def test_state_code_disambiguated_by_country():
+    """TN means Tennessee in the US, Tamil Nadu in India -- docs/DATA_PATTERNS_REPORT.md #1."""
+    us = normalize_address("123 Main St, Nashville, TN", "us")
+    india = normalize_address("Pl.no. 32, Krishnagiri, Dharmapuri, TN", "india")
+    assert "tennessee" in us.split() and "tamil" in india.split(), (us, india)
+    # base ADDRESS_ABBREVIATIONS pass must NOT resolve these without a country
+    unknown = normalize_address("123 Main St, Somewhere, TN")
+    assert "tn" in unknown.split(), unknown
+
+
+def test_native_script_name_survives_as_one_intact_token():
+    """docs/DATA_PATTERNS_REPORT.md #2 -- was shattering into single letters."""
+    n = normalize_name("नॉर्थ इन्वेस्टमेंट")
+    assert " " not in n.strip() or len(n.split()) <= 3, n
+    assert len(n) > 3, n
+
+
+def test_business_name_collisions_flagged_by_geo_agreement():
+    """docs/DATA_PATTERNS_REPORT.md #3: same name, different city -> no address overlap."""
+    assert not geo_agreement("100 Main St, Athens, TN", "5 Elm Ave, Massapequa Park, NY", "us")
+    assert geo_agreement("100 Main St, Athens, TN", "200 Oak Rd, Athens, TN", "us")
+
+
+def test_domain_style_name_stripped_and_matched_by_containment():
+    """docs/DATA_PATTERNS_REPORT.md #4."""
+    assert strip_domain_style("castleexpresstactical.com") == "castleexpresstactical"
+    assert strip_domain_style("Castle Express Tactical Inc") == "Castle Express Tactical Inc"
+    assert domain_name_matches("Castle Express Tactical Inc", "castleexpresstactical.com")
+    assert not domain_name_matches("Castle Express Tactical Inc", "Unrelated Business LLC")
+
+
+def test_deleetify_recovers_digit_letter_confusables():
+    """docs/DATA_PATTERNS_REPORT.md #5."""
+    assert "clear" in deleetify_variants("c1ear")
+    assert "villanueva" in [v.lower() for v in deleetify_variants("Vi1lanueva")]
+    assert deleetify_variants("ab") == []  # too short
+    assert deleetify_variants("hello") == []  # no digit
+
+
+def test_dotted_legal_suffixes_stripped_prefix_and_suffix():
+    """docs/DATA_PATTERNS_REPORT.md #6."""
+    assert normalize_name("Allyson's Fitness, LLC") == normalize_name("ALLYSON'S FITNESS, L.L.C.")
+    assert normalize_name("Foot & Ankle Physicians LLC") == normalize_name("L.L.C. Foot & Ankle Physicians")
+    assert normalize_name("United World") == normalize_name("United World P.C.")
+
+
+def test_private_ltd_suffix_recognized():
+    """docs/DATA_PATTERNS_REPORT.md #7."""
+    assert normalize_name("Technology Developers Private Limited") == normalize_name("TECHNOLOGY DEVELOPERS PRIVATE LTD")
+
+
+def test_dba_marker_keeps_real_suffix_name():
+    """docs/DATA_PATTERNS_REPORT.md #8."""
+    assert normalize_name("Cirazeta D.B.A. Innovative Marine Partners Inc") == normalize_name("Innovative Marine Partners Inc")
+    assert normalize_name("Onyxorbi DBA: Rev It Up Tattoo Inc") == normalize_name("Rev It Up Tattoo Inc")
+
+
+def test_short_digit_address_tokens_join_the_word_pool():
+    """docs/DATA_PATTERNS_REPORT.md #9."""
+    import pandas as pd
+    from shared.blocking import _explode_address_word_tokens
+
+    records = pd.DataFrame({
+        "entity_id": ["A"], "country": ["india"], "address": ["plot 32 krishnagiri"],
+    })
+    tokens = set(_explode_address_word_tokens(records)["token"])
+    assert "32" in tokens, tokens
+    # a long digit token must still be excluded here (handled by the digit pass)
+    records2 = pd.DataFrame({
+        "entity_id": ["A"], "country": ["us"], "address": ["1234 main street"],
+    })
+    tokens2 = set(_explode_address_word_tokens(records2)["token"])
+    assert "1234" not in tokens2, tokens2
+
+
+def test_placeholder_tokens_stripped_from_address():
+    """docs/DATA_PATTERNS_REPORT.md #10."""
+    a = normalize_address("628 King Avenue, Waukomis, Oklahoma, N/A")
+    assert "n" not in a.split() and "a" not in a.split() and "na" not in a.split(), a
+    b = normalize_address("628 King Avenue, Waukomis, Oklahoma, null")
+    assert "null" not in b.split(), b
+
+
+def test_name_address_row_and_series_normalization_agree():
+    """The vectorized *_series functions duplicate _clean()'s logic rather
+    than calling it (required for real-scale performance) -- this guards
+    against the two paths drifting apart on any of the fixes above."""
+    import pandas as pd
+
+    names = pd.Series([
+        "Allyson's Fitness, LLC", "L.L.C. Foot & Ankle Physicians",
+        "castleexpresstactical.com", "Cirazeta D.B.A. Innovative Marine Partners Inc",
+        "नॉर्थ इन्वेस्टमेंट",
+        "TECHNOLOGY DEVELOPERS PRIVATE LTD",
+    ])
+    row_wise = [normalize_name(n) for n in names]
+    vectorized = list(normalize_name_series(names))
+    assert row_wise == vectorized, list(zip(row_wise, vectorized))
+
+    addresses = pd.Series([
+        "2932 Cornwall Road, Unit APARTMENT 2, Dundalk, MD",
+        "Pl.no. 32, Krishnagiri, Dharmapuri, TN",
+        "628 King Avenue, Waukomis, Oklahoma, N/A",
+    ])
+    countries = pd.Series(["us", "india", "us"])
+    row_wise_a = [normalize_address(a, c) for a, c in zip(addresses, countries)]
+    vectorized_a = list(normalize_address_series(addresses, countries))
+    assert row_wise_a == vectorized_a, list(zip(row_wise_a, vectorized_a))
+
+
 if __name__ == "__main__":
     test_f_beta_for_entity()
     test_macro_f_beta()
@@ -134,4 +264,16 @@ if __name__ == "__main__":
     test_read_id_map_and_merge_round_trip()
     test_capped_join_chunking_matches_single_pass()
     test_exclusive_assignment_keeps_each_record_under_its_best_s1()
+    test_state_abbreviation_expansion_matches_spelled_out()
+    test_state_code_disambiguated_by_country()
+    test_native_script_name_survives_as_one_intact_token()
+    test_business_name_collisions_flagged_by_geo_agreement()
+    test_domain_style_name_stripped_and_matched_by_containment()
+    test_deleetify_recovers_digit_letter_confusables()
+    test_dotted_legal_suffixes_stripped_prefix_and_suffix()
+    test_private_ltd_suffix_recognized()
+    test_dba_marker_keeps_real_suffix_name()
+    test_short_digit_address_tokens_join_the_word_pool()
+    test_placeholder_tokens_stripped_from_address()
+    test_name_address_row_and_series_normalization_agree()
     print("all shared/tests.py checks passed")

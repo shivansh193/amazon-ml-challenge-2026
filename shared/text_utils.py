@@ -1,13 +1,22 @@
 """Text normalization shared across approaches that work on raw name/address
 strings (currently approach 1; approach 2's feature engineering can reuse
 this too instead of re-deriving its own normalization).
+
+Fixes below reference docs/DATA_PATTERNS_REPORT.md's numbered findings
+(mined from real train_ground_truth.tsv pairs) directly.
 """
 import re
+import unicodedata
+
+try:
+    from anyascii import anyascii as _anyascii
+except ImportError:  # pragma: no cover - exercised only if the dep is missing
+    _anyascii = None
 
 LEGAL_SUFFIXES = [
-    "private limited", "pvt ltd", "pte ltd",
+    "private limited", "private ltd", "pvt ltd", "pte ltd",
     "limited", "ltd", "incorporated", "inc", "corporation", "corp",
-    "llc", "llp", "co", "company", "gmbh", "sarl", "sas", "pvt",
+    "llc", "llp", "plc", "lp", "pc", "co", "company", "gmbh", "sarl", "sas", "pvt",
 ]
 
 ADDRESS_ABBREVIATIONS = {
@@ -16,12 +25,98 @@ ADDRESS_ABBREVIATIONS = {
     "ln": "lane", "dr": "drive", "ct": "court", "pl": "place",
     "hwy": "highway", "sq": "square", "ste": "suite",
     "n": "north", "s": "south", "e": "east", "w": "west",
+    # US state postal codes -> full name (docs/DATA_PATTERNS_REPORT.md #1 --
+    # by far the highest-frequency gap found: 45.5% of US ground-truth pairs
+    # have one side spelled out and the other abbreviated, with zero token
+    # overlap today). "fl" and "ct" are deliberately left mapped to
+    # floor/court above rather than overridden to Florida/Connecticut --
+    # those are pre-existing, already-relied-on signals.
+    "al": "alabama", "ak": "alaska", "az": "arizona", "ar": "arkansas",
+    "ca": "california", "co": "colorado", "de": "delaware",
+    "hi": "hawaii", "id": "idaho", "il": "illinois", "in": "indiana",
+    "ia": "iowa", "ks": "kansas", "ky": "kentucky", "la": "louisiana",
+    "me": "maine", "md": "maryland", "ma": "massachusetts", "mi": "michigan",
+    "mn": "minnesota", "ms": "mississippi", "mo": "missouri", "mt": "montana",
+    "ne": "nebraska", "nv": "nevada", "nh": "new hampshire", "nj": "new jersey",
+    "nm": "new mexico", "ny": "new york", "nc": "north carolina",
+    "nd": "north dakota", "oh": "ohio", "ok": "oklahoma", "pa": "pennsylvania",
+    "ri": "rhode island", "sc": "south carolina", "sd": "south dakota",
+    "tx": "texas", "ut": "utah", "vt": "vermont", "va": "virginia",
+    "wa": "washington", "wv": "west virginia", "wi": "wisconsin",
+    "wy": "wyoming", "dc": "district of columbia",
+    # Indian state/UT codes -> full name (same finding, 28.7% of India pairs).
+    "ka": "karnataka", "hr": "haryana", "gj": "gujarat", "rj": "rajasthan",
+    "wb": "west bengal", "mh": "maharashtra", "dl": "delhi", "kl": "kerala",
+    "ap": "andhra pradesh", "ts": "telangana", "tg": "telangana",
+    "up": "uttar pradesh", "mp": "madhya pradesh", "pb": "punjab",
+    "hp": "himachal pradesh", "jh": "jharkhand", "as": "assam",
+    "cg": "chhattisgarh", "br": "bihar", "uk": "uttarakhand",
 }
+
+# Codes that mean a DIFFERENT state depending on country -- resolved by the
+# record's own country field instead of the flat dict above. Found by
+# cross-checking the two state lists above against each other: TN
+# (Tennessee/US vs Tamil Nadu/India -- the report's own India example uses
+# "TN" for Tamil Nadu), GA (Georgia/US vs Goa/India), OR (Oregon/US vs
+# Odisha/India, which the report lists as "OD"/"OR"). Deliberately NOT in
+# ADDRESS_ABBREVIATIONS above so the country-blind base pass leaves them
+# untouched; normalize_address()/normalize_address_series() apply this
+# override afterward when a country is known.
+COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS = {
+    "us": {"tn": "tennessee", "ga": "georgia", "or": "oregon"},
+    "india": {"tn": "tamil nadu", "ga": "goa", "or": "odisha"},
+}
+
+# Literal placeholder tokens that carry no address signal
+# (docs/DATA_PATTERNS_REPORT.md #10).
+PLACEHOLDER_PATTERN = re.compile(r"\bn\s*/\s*a\b|\b(?:null|none|nil)\b", re.IGNORECASE)
 
 # landmark-style filler that carries no matching signal ("near sbi atm", "opp city mall")
 LANDMARK_PATTERN = re.compile(r"\b(near|opp|opposite|behind|next to)\b.*")
 
 STOPWORD_TOKENS = {"the", "and", "of", "a", "an", "in", "at"}
+
+# Devanagari/Bengali/Gujarati/etc. combining marks (matras, virama) are not
+# part of Python's \w -- _clean()'s [^\w\s] strip below would otherwise
+# replace them with a space and shatter every Indic word into disconnected
+# single letters (docs/DATA_PATTERNS_REPORT.md #2). This is a safety net for
+# when anyascii is unavailable or leaves stray marks behind; anyascii
+# (below) is the primary, more complete fix.
+_COMBINING_MARKS_PATTERN = re.compile(
+    "[" + "".join(
+        f"\\u{cp:04x}" for cp in range(0x0300, 0x0370)  # combining diacritics
+    ) + "".join(
+        f"\\u{cp:04x}" for cp in range(0x0900, 0x0E00)  # Indic block combining marks live in here
+        if unicodedata.category(chr(cp)) in ("Mn", "Mc")
+    ) + "]"
+)
+
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+
+# Collapse dotted single-letter abbreviations ("L.L.C." -> "LLC", "P.C." ->
+# "PC") BEFORE the general punctuation strip turns each "." into a
+# word-breaking space (docs/DATA_PATTERNS_REPORT.md #6) -- otherwise
+# "L.L.C." becomes three separate one-letter tokens that never match the
+# literal "llc" suffix string LEGAL_SUFFIXES looks for.
+_DOTTED_ABBR_RE = re.compile(r"\b(?:[a-zA-Z]\.){1,4}")
+
+# DBA / "trading as" synthetic noise prefix (docs/DATA_PATTERNS_REPORT.md #8):
+# "Cirazeta D.B.A. Innovative Marine Partners Inc" -- the real name is the
+# suffix half in every example found in the report's sample.
+_DBA_MARKER_RE = re.compile(
+    r"\b(?:d\.?\s*/?\s*b\.?\s*/?\s*a\.?|trading\s+as|formerly\s+known\s+as|f/k/a|also\s+known\s+as|aka)\b",
+    re.IGNORECASE,
+)
+
+# Domain-style name field (the business name replaced by a bare URL,
+# docs/DATA_PATTERNS_REPORT.md #4): strip the www./M/s wrapper, the TLD, and
+# any trailing "| ..." fragment, leaving the glued alphanumeric blob. Doesn't
+# restore word boundaries (order inside the blob is sometimes scrambled) but
+# removes URL noise that otherwise pollutes character-level similarity.
+_DOMAIN_STYLE_RE = re.compile(
+    r"^(?:m/s\.?\s*|www\.)*([a-z0-9-]+)\.(?:com|in|org|net|co|biz|info)(?:\s*\|.*)?$",
+    re.IGNORECASE,
+)
 
 _SOUNDEX_DIGITS = {
     **dict.fromkeys("bfpv", "1"),
@@ -33,6 +128,14 @@ _SOUNDEX_DIGITS = {
 }
 _SOUNDEX_SKIP = set("hw")        # same-code consonants separated by h/w collapse
 _SOUNDEX_VOWELS = set("aeiouy")  # vowels separate: the same code is emitted twice
+
+# Digit/letter "confusable" substitutions (docs/DATA_PATTERNS_REPORT.md #5):
+# deliberately injected noise, not organic typos -- "1" is used for both "l"
+# and "i" in different examples, so both variants are generated.
+_LEET_MAPS = [
+    str.maketrans({"0": "o", "1": "l", "5": "s", "3": "e", "4": "a", "7": "t", "8": "b"}),
+    str.maketrans({"0": "o", "1": "i", "5": "s", "3": "e", "4": "a", "7": "t", "8": "b"}),
+]
 
 
 def soundex(token: str) -> str:
@@ -62,8 +165,104 @@ def soundex(token: str) -> str:
     return (first + "".join(codes) + "000")[:4]
 
 
+def deleetify_variants(token: str) -> list[str]:
+    """De-leetify a token that mixes letters and digits (e.g. "c1ear" ->
+    "clear", "vi1lanueva" -> "villanueva") -- see docs/DATA_PATTERNS_REPORT.md
+    #5. Returns [] for tokens too short or that don't mix letter+digit, so
+    callers can skip them cheaply. Callers should keep BOTH the original and
+    any returned variant (as separate token/soundex candidates) so real
+    alphanumeric content (e.g. a unit number embedded in a name) isn't
+    silently destroyed.
+    """
+    if len(token) < 3:
+        return []
+    has_digit = any(c.isdigit() for c in token)
+    has_alpha = any(c.isalpha() for c in token)
+    if not (has_digit and has_alpha):
+        return []
+    variants = {token.translate(m) for m in _LEET_MAPS}
+    variants.discard(token)
+    return sorted(variants)
+
+
+def strip_domain_style(name: str) -> str:
+    """If `name` is literally a domain (optionally with an M/s./www. prefix
+    or a trailing "| ..." fragment), strip the wrapper and TLD (see
+    docs/DATA_PATTERNS_REPORT.md #4). Returns `name` unchanged otherwise.
+    """
+    m = _DOMAIN_STYLE_RE.match(name.strip())
+    return m.group(1) if m else name
+
+
+def domain_name_matches(name: str, other_name: str) -> bool:
+    """True if one side is a domain-style name (see strip_domain_style)
+    whose glued alphanumeric blob contains, or is contained by, the other
+    side's name with spaces/punctuation removed (docs/DATA_PATTERNS_REPORT.md
+    #4 -- word order inside the blob is sometimes scrambled relative to the
+    real name, e.g. "privateprojectsswaraj.com" for "Swaraj Projects Private
+    Limited", so containment rather than exact-token overlap is what
+    recovers these). This is a scoring-time/feature helper for approaches
+    that want it -- normal token-overlap blocking can't express a containment
+    match, so it is not wired into shared/blocking.py.
+    """
+    stripped_name, stripped_other = strip_domain_style(name), strip_domain_style(other_name)
+    if stripped_name == name and stripped_other == other_name:
+        return False  # neither side is domain-style
+    domain_blob = re.sub(r"[^a-z0-9]", "", (stripped_name if stripped_name != name else stripped_other).lower())
+    other_blob = re.sub(r"[^a-z0-9]", "", (other_name if stripped_name != name else name).lower())
+    if not domain_blob or not other_blob:
+        return False
+    return other_blob in domain_blob or domain_blob in other_blob
+
+
+def geo_agreement(address_a: str, address_b: str, country: str | None = None) -> bool:
+    """True if two RAW addresses share at least one normalized address word
+    token (length >= 3) -- a cheap geographic-agreement signal.
+
+    docs/DATA_PATTERNS_REPORT.md #3: 61% of a sampled singletons had an exact
+    normalized-name "twin" elsewhere with a COMPLETELY different address
+    (e.g. "Vanguard" in Athens TN vs unrelated "Vanguard Inc." in Massapequa
+    Park NY) -- under F_0.5's 2x precision weight, letting name similarity
+    alone decide a match is a real precision hazard. This is a plain helper
+    for an approach's own scoring/decision code to use as a gate alongside
+    name similarity; it is not wired into any approach automatically.
+    """
+    tokens_a = {t for t in normalize_address(address_a, country).split() if len(t) >= 3}
+    tokens_b = {t for t in normalize_address(address_b, country).split() if len(t) >= 3}
+    return bool(tokens_a & tokens_b)
+
+
+def _dba_suffix(name: str) -> str:
+    """Split off a DBA/trading-as/aka marker and keep the suffix half (the
+    real business name in every example found -- docs/DATA_PATTERNS_REPORT.md
+    #8). Returns `name` unchanged if no marker is found or the suffix is empty.
+    """
+    parts = _DBA_MARKER_RE.split(name, maxsplit=1)
+    if len(parts) >= 2 and parts[1].strip():
+        return parts[1].strip()
+    return name
+
+
+def _transliterate(text: str) -> str:
+    """Best-effort ASCII transliteration of any non-ASCII script (Indic
+    scripts, accented Latin, etc.) via `anyascii` -- see
+    docs/DATA_PATTERNS_REPORT.md #2. No-op if the library isn't installed or
+    on any failure; this must never crash the shared normalization path.
+    """
+    if _anyascii is None or not text:
+        return text
+    try:
+        return _anyascii(text)
+    except Exception:
+        return text
+
+
 def _clean(text: str) -> str:
     t = text.lower().strip()
+    if _NON_ASCII_RE.search(t):
+        t = _transliterate(t).lower()
+    t = _COMBINING_MARKS_PATTERN.sub("", t)
+    t = _DOTTED_ABBR_RE.sub(lambda m: m.group(0).replace(".", ""), t)
     t = t.replace("&", " and ")
     t = re.sub(r"[^\w\s]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
@@ -71,22 +270,60 @@ def _clean(text: str) -> str:
 
 
 def normalize_name(name: str) -> str:
-    n = _clean(name)
+    n = strip_domain_style(name)
+    n = _dba_suffix(n)
+    n = _clean(n)
     for suffix in LEGAL_SUFFIXES:
         if n.endswith(" " + suffix):
             n = n[: -(len(suffix) + 1)].strip()
+        if n.startswith(suffix + " "):
+            n = n[len(suffix) + 1:].strip()
     return n
 
 
-def normalize_address(address: str) -> str:
+def normalize_address(address: str, country: str | None = None) -> str:
     a = LANDMARK_PATTERN.sub("", address.lower()).strip()
+    a = PLACEHOLDER_PATTERN.sub(" ", a)
     a = _clean(a)
-    tokens = [ADDRESS_ABBREVIATIONS.get(tok, tok) for tok in a.split()]
+    overrides = COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.get((country or "").strip().lower(), {})
+    tokens = [overrides.get(tok) or ADDRESS_ABBREVIATIONS.get(tok, tok) for tok in a.split()]
     return " ".join(tokens)
 
 
 def tokenize(text: str, min_len: int = 3) -> list[str]:
     return [t for t in text.split() if len(t) >= min_len and t not in STOPWORD_TOKENS]
+
+
+def _transliterate_series(s):
+    """Vectorized-ish _transliterate() for a pandas Series -- skips the
+    (Python-level, per-value) transliteration call entirely for values with
+    no non-ASCII characters (the overwhelming majority at real scale), and
+    computes it once per unique remaining value (mirrors how soundex() is
+    computed over unique tokens in shared/blocking.py)."""
+    if _anyascii is None:
+        return s
+    non_ascii = s.str.contains(_NON_ASCII_RE, regex=True, na=False)
+    if not non_ascii.any():
+        return s
+    uniq = s[non_ascii].unique()
+    mapping = {v: _transliterate(v) for v in uniq}
+    return s.where(~non_ascii, s.map(mapping))
+
+
+def _strip_domain_style_series(names):
+    extracted = names.str.strip().str.extract(_DOMAIN_STYLE_RE, expand=True)[0]
+    return extracted.where(extracted.notna(), names)
+
+
+def _dba_suffix_series(names):
+    has_marker = names.str.contains(_DBA_MARKER_RE, regex=True, na=False)
+    if not has_marker.any():
+        return names
+    subset = names[has_marker]
+    parts = subset.str.split(_DBA_MARKER_RE, n=1, regex=True)
+    suffixes = parts.apply(lambda p: p[1].strip() if len(p) >= 2 and p[1].strip() else None)
+    replacement = suffixes.where(suffixes.notna(), subset)
+    return names.where(~has_marker, replacement)
 
 
 def normalize_name_series(names):
@@ -98,23 +335,50 @@ def normalize_name_series(names):
     """
     import re as _re
 
-    s = names.str.lower().str.strip()
+    s = _strip_domain_style_series(names)
+    s = _dba_suffix_series(s)
+    s = s.str.lower().str.strip()
+    s = _transliterate_series(s).str.lower()
+    s = s.str.replace(_COMBINING_MARKS_PATTERN, "", regex=True)
+    s = s.str.replace(_DOTTED_ABBR_RE, lambda m: m.group(0).replace(".", ""), regex=True)
     s = s.str.replace("&", " and ", regex=False)
     s = s.str.replace(r"[^\w\s]", " ", regex=True)
     s = s.str.replace(r"\s+", " ", regex=True).str.strip()
     for suffix in LEGAL_SUFFIXES:
-        pattern = r"\s" + _re.escape(suffix) + r"$"
-        s = s.str.replace(pattern, "", regex=True)
+        end_pattern = r"\s" + _re.escape(suffix) + r"$"
+        s = s.str.replace(end_pattern, "", regex=True)
+        start_pattern = r"^" + _re.escape(suffix) + r"\s"
+        s = s.str.replace(start_pattern, "", regex=True)
     return s
 
 
-def normalize_address_series(addresses):
-    """Vectorized equivalent of normalize_address() for a pandas Series."""
+def normalize_address_series(addresses, countries=None):
+    """Vectorized equivalent of normalize_address() for a pandas Series.
+
+    `countries` (an aligned Series, optional) resolves state codes that mean
+    a different place depending on country -- see
+    COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.
+    """
     a = addresses.str.lower().str.replace(LANDMARK_PATTERN, "", regex=True).str.strip()
+    a = a.str.replace(PLACEHOLDER_PATTERN, " ", regex=True)
+    a = _transliterate_series(a).str.lower()
+    a = a.str.replace(_COMBINING_MARKS_PATTERN, "", regex=True)
+    a = a.str.replace(_DOTTED_ABBR_RE, lambda m: m.group(0).replace(".", ""), regex=True)
     a = a.str.replace("&", " and ", regex=False)
     a = a.str.replace(r"[^\w\s]", " ", regex=True)
     a = a.str.replace(r"\s+", " ", regex=True).str.strip()
     # expand abbreviations token-by-token (still vectorized: one regex pass per abbrev)
     for abbr, full in ADDRESS_ABBREVIATIONS.items():
         a = a.str.replace(rf"\b{abbr}\b", full, regex=True)
+    if countries is not None:
+        norm_countries = countries.astype(str).str.strip().str.lower()
+        for country_key, overrides in COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.items():
+            mask = (norm_countries == country_key).to_numpy()
+            if not mask.any():
+                continue
+            subset = a[mask]
+            for abbr, full in overrides.items():
+                subset = subset.str.replace(rf"\b{abbr}\b", full, regex=True)
+            a = a.copy()
+            a[mask] = subset
     return a

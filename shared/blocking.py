@@ -41,6 +41,7 @@ import numpy as np
 from shared.submission import read_id_map
 from shared.text_utils import (
     STOPWORD_TOKENS,
+    deleetify_variants,
     normalize_address_series,
     normalize_name_series,
     soundex,
@@ -67,14 +68,23 @@ DEFAULT_MAX_TOKEN_DF_RATIO = 0.0005
 DEFAULT_MAX_JOIN_ROWS = 20_000_000
 MIN_TOKEN_LEN = 3
 MIN_DIGIT_TOKEN_LEN = 4
+# Plot/door/survey/building numbers are very often 1-3 digits ("Plot No. 32",
+# "H.No 32") and today fall into neither the word pool (MIN_TOKEN_LEN=3 plus
+# an explicit digit exclusion) nor the digit pool (MIN_DIGIT_TOKEN_LEN=4) --
+# silently dropped (docs/DATA_PATTERNS_REPORT.md #9, ~31% of pairs affected).
+# Joined into the joint name+address word pool below (not a bare digit pass)
+# because a short number alone is too common to be discriminative on its own
+# -- exactly like "robinson" alone -- so it needs the same word co-occurrence
+# tiebreak _explode_address_word_tokens already gives common name words.
+MIN_SHORT_DIGIT_TOKEN_LEN = 2
 
 
 def normalize_records(df: pd.DataFrame) -> pd.DataFrame:
     """entity_id, business_name, business_address, country -> entity_id, name, address, country (all normalized, vectorized)."""
     out = df[["entity_id"]].copy()
-    out["name"] = normalize_name_series(df["business_name"])
-    out["address"] = normalize_address_series(df["business_address"])
     out["country"] = df["country"].str.strip().str.lower()
+    out["name"] = normalize_name_series(df["business_name"])
+    out["address"] = normalize_address_series(df["business_address"], out["country"])
     return out
 
 
@@ -88,13 +98,28 @@ def records_lookup(records: pd.DataFrame) -> dict[str, dict]:
     }
 
 
+def _add_deleetified_variants(tmp: pd.DataFrame) -> pd.DataFrame:
+    """Add extra token rows for de-leetified variants (docs/DATA_PATTERNS_
+    REPORT.md #5, e.g. "c1ear" -> "clear") alongside the originals -- computed
+    over unique tokens only, same performance discipline as soundex() below.
+    """
+    uniq = tmp["token"].unique()
+    variant_map = {tok: variants for tok in uniq if (variants := deleetify_variants(tok))}
+    if not variant_map:
+        return tmp
+    hits = tmp[tmp["token"].isin(variant_map)].copy()
+    hits["token"] = hits["token"].map(variant_map)
+    extra = hits.explode("token")
+    return pd.concat([tmp, extra], ignore_index=True)
+
+
 def _explode_name_tokens(records: pd.DataFrame) -> pd.DataFrame:
     tmp = records[["entity_id", "country"]].copy()
     tmp["token"] = records["name"].str.split()
     tmp = tmp.explode("token").dropna(subset=["token"])
     tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
     tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
-    return tmp
+    return _add_deleetified_variants(tmp)
 
 
 def _explode_address_word_tokens(records: pd.DataFrame) -> pd.DataFrame:
@@ -116,8 +141,15 @@ def _explode_address_word_tokens(records: pd.DataFrame) -> pd.DataFrame:
     tmp = records[["entity_id", "country"]].copy()
     tmp["token"] = records["address"].str.split()
     tmp = tmp.explode("token").dropna(subset=["token"])
-    tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
-    tmp = tmp[~tmp["token"].str.isdigit()]  # digits are handled by _explode_digit_tokens
+    is_digit = tmp["token"].str.isdigit()
+    tok_len = tmp["token"].str.len()
+    # Long digit tokens (PIN/building numbers, >= MIN_DIGIT_TOKEN_LEN) stay
+    # excluded here -- handled by _explode_digit_tokens' own separately-capped
+    # pass. Short (1-3 digit) tokens are kept here rather than dropped
+    # entirely, see MIN_SHORT_DIGIT_TOKEN_LEN's comment above.
+    keep_word = (~is_digit) & (tok_len >= MIN_TOKEN_LEN)
+    keep_short_digit = is_digit & tok_len.between(MIN_SHORT_DIGIT_TOKEN_LEN, MIN_DIGIT_TOKEN_LEN - 1)
+    tmp = tmp[keep_word | keep_short_digit]
     tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
     return tmp
 
@@ -146,6 +178,7 @@ def _explode_phonetic_tokens(records: pd.DataFrame) -> pd.DataFrame:
     tmp = tmp[tmp["token"].str.len() >= MIN_TOKEN_LEN]
     tmp = tmp[~tmp["token"].isin(STOPWORD_TOKENS)]
     tmp = tmp[~tmp["token"].str.isdigit()]
+    tmp = _add_deleetified_variants(tmp)
     mapping = {tok: soundex(tok) for tok in tmp["token"].unique()}
     tmp["token"] = tmp["token"].map(mapping)
     tmp = tmp[tmp["token"] != ""]
