@@ -32,12 +32,9 @@ output/**/*.tsv
 .ipynb_checkpoints/
 .DS_Store
 
-# docs, AI/agent notes, run logs -- keep local, only code goes to GitHub
+# AI/agent scratch notes, run logs -- keep local, not part of the solution
 CLAUDE.md
 .claude/
-*.md
-docs/
-*.pdf
 output_*.txt
 *.log
 run_all.sh
