@@ -229,6 +229,29 @@ def test_placeholder_tokens_stripped_from_address():
     assert "null" not in b.split(), b
 
 
+def test_unseen_country_gets_generic_normalization_only():
+    """Country is an open set; the test set has a country (France) absent from
+    train. State codes of train countries must not leak into other countries'
+    text: country-blind, US codes turned "DE LA" into "delaware louisiana"."""
+    for country in ("france", "some-unseen-country", None):
+        a = normalize_address("246 A BD. DE LA RÉPUBLIQUE, Dunkerque", country).split()
+        assert "delaware" not in a and "louisiana" not in a, (country, a)
+        assert {"de", "la", "republique"} <= set(a), (country, a)
+    assert "maryland" in normalize_address("Cornwall Road, Dundalk, MD", "us").split()
+    assert "karnataka" in normalize_address("Indiranagar, Bangalore, KA", "india").split()
+
+
+def test_numero_sign_keeps_house_number():
+    """"N°19" transliterated to "ndeg19", losing the number as a token."""
+    assert normalize_address("N°19 R DAUZATS, BORDEAUX").split()[0] == "19"
+    assert normalize_address("nº 5 Main St").split()[0] == "5"
+
+
+def test_more_legal_forms_stripped():
+    assert normalize_name("Rue Maternelle EURL") == normalize_name("Rue Maternelle") == "rue maternelle"
+    assert normalize_name("Centre Hospitalier Saint Gin SASU") == "centre hospitalier saint gin"
+
+
 def test_leading_zeros_stripped_from_address_numbers():
     """Real train pair: "4789 Sandra Lane" vs "004789 Sandra Ln"."""
     assert normalize_address("4789 Sandra Lane, MN", "us").split()[0] == "4789"
@@ -327,8 +350,9 @@ def test_name_address_row_and_series_normalization_agree():
         "Pl.no. 32, Krishnagiri, Dharmapuri, TN",
         "628 King Avenue, Waukomis, Oklahoma, N/A",
         "004789 Sandra Ln, Minnesota, ST PAUL",
+        "246 A BD. DE LA RÉPUBLIQUE, St Etienne, R DAUZATS",
     ])
-    countries = pd.Series(["us", "india", "us", "us"])
+    countries = pd.Series(["us", "india", "us", "us", "france"])
     row_wise_a = [normalize_address(a, c) for a, c in zip(addresses, countries)]
     vectorized_a = list(normalize_address_series(addresses, countries))
     assert row_wise_a == vectorized_a, list(zip(row_wise_a, vectorized_a))
@@ -353,6 +377,9 @@ if __name__ == "__main__":
     test_dba_marker_keeps_real_suffix_name()
     test_short_digit_address_tokens_join_the_word_pool()
     test_placeholder_tokens_stripped_from_address()
+    test_unseen_country_gets_generic_normalization_only()
+    test_numero_sign_keeps_house_number()
+    test_more_legal_forms_stripped()
     test_leading_zeros_stripped_from_address_numbers()
     test_char_blocking_retrieves_typo_that_word_blocking_misses()
     test_char_blocking_targeted_passes_for_missing_address_and_indic_name()
