@@ -252,6 +252,17 @@ def test_batched_tfidf_cosine_matches_sklearn_and_probs_match_predictions():
         v = featurizer.address_vectorizer.transform([a["address"], b["address"]])
         assert abs(X[i, -1] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
 
+    from rapidfuzz import fuzz
+    for i, (a, b) in enumerate(pairs):
+        expected = [
+            fuzz.token_sort_ratio(a["name"], b["name"]) / 100,
+            fuzz.token_set_ratio(a["name"], b["name"]) / 100,
+            fuzz.ratio(a["name"], b["name"]) / 100,
+        ]
+        assert np.allclose(X[i, :3], expected), (X[i, :3], expected)
+        assert abs(X[i, 5] - fuzz.token_set_ratio(a["address"], b["address"]) / 100) < 1e-9
+        assert X[i, 7] == 1.0  # country_match, all US
+
     # ids= filter keeps only requested records
     assert set(run._records_by_id(s2, ids={"S2-2"})) == {"S2-2"}
 

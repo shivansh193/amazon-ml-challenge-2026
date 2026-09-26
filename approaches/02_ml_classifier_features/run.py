@@ -28,11 +28,15 @@ lands (see local_validate() below):
 """
 import argparse
 import random
+import shutil
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from rapidfuzz import fuzz
+from rapidfuzz.process import cpdist
 from sklearn.feature_extraction.text import TfidfVectorizer
 from xgboost import XGBClassifier
 
@@ -50,12 +54,19 @@ from shared.blocking import (  # noqa: E402
 )
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
-from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
+from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
 from shared.text_utils import normalize_address, normalize_name, tokenize  # noqa: E402
 
 # TF-IDF IDF stats from a random sample; fitting char n-grams on all ~12M
 # records needs far more RAM than a 16GB machine has, for no real gain.
 TFIDF_FIT_SAMPLE = 200_000
+
+_T0 = time.time()
+
+
+def _log(msg: str) -> None:
+    print(f"[{time.time() - _T0:6.0f}s] {msg}", flush=True)
+
 
 FEATURE_NAMES = [
     "name_token_sort_ratio",
@@ -87,9 +98,6 @@ def _normalize_record(row) -> dict:
         "name": norm_name,
         "address": norm_addr,
         "country": row.country.strip().lower(),
-        "name_tokens": set(tokenize(norm_name)),
-        "address_tokens": set(tokenize(norm_addr)),
-        "digit_tokens": set(_digit_tokens(norm_addr)),
     }
 
 
@@ -140,8 +148,10 @@ class Featurizer:
         name_a, name_b = record_a["name"], record_b["name"]
         addr_a, addr_b = record_a["address"], record_b["address"]
 
-        name_tokens_a, name_tokens_b = record_a["name_tokens"], record_b["name_tokens"]
-        addr_tokens_a, addr_tokens_b = record_a["address_tokens"], record_b["address_tokens"]
+        # token sets built per pair, not stored per record: storing them for
+        # millions of candidate records pushed peak memory past 20GB
+        name_tokens_a, name_tokens_b = set(tokenize(name_a)), set(tokenize(name_b))
+        addr_tokens_a, addr_tokens_b = set(tokenize(addr_a)), set(tokenize(addr_b))
 
         name_union = name_tokens_a | name_tokens_b
         name_jaccard = len(name_tokens_a & name_tokens_b) / len(name_union) if name_union else 1.0
@@ -149,7 +159,7 @@ class Featurizer:
         addr_union = addr_tokens_a | addr_tokens_b
         address_jaccard = len(addr_tokens_a & addr_tokens_b) / len(addr_union) if addr_union else 1.0
 
-        digit_overlap = 1.0 if (record_a["digit_tokens"] & record_b["digit_tokens"]) else 0.0
+        digit_overlap = 1.0 if set(_digit_tokens(addr_a)) & set(_digit_tokens(addr_b)) else 0.0
         country_match = 1.0 if record_a["country"] == record_b["country"] else 0.0
 
         max_name_len = max(len(name_a), len(name_b), 1)
@@ -157,28 +167,28 @@ class Featurizer:
         max_addr_len = max(len(addr_a), len(addr_b), 1)
         address_len_diff = abs(len(addr_a) - len(addr_b)) / max_addr_len
 
-        return [
-            fuzz.token_sort_ratio(name_a, name_b) / 100,
-            fuzz.token_set_ratio(name_a, name_b) / 100,
-            fuzz.ratio(name_a, name_b) / 100,
-            name_jaccard,
-            address_jaccard,
-            fuzz.token_set_ratio(addr_a, addr_b) / 100,
-            digit_overlap,
-            country_match,
-            name_len_diff,
-            address_len_diff,
-        ]
+        return [name_jaccard, address_jaccard, digit_overlap, country_match, name_len_diff, address_len_diff]
 
     def build_features(self, pairs: list[tuple[dict, dict]]) -> np.ndarray:
         if not pairs:
             return np.zeros((0, len(FEATURE_NAMES)))
+        names_a, names_b = [a["name"] for a, _ in pairs], [b["name"] for _, b in pairs]
+        addrs_a, addrs_b = [a["address"] for a, _ in pairs], [b["address"] for _, b in pairs]
+
+        def fz(scorer, xa, xb):  # element-wise pairs, multi-threaded in C++
+            return cpdist(xa, xb, scorer=scorer, workers=-1, dtype=np.float64) / 100
+
         base = np.array([self._base_features(a, b) for a, b in pairs])
-        name_cos = self._tfidf_cosine(self.name_vectorizer, [a["name"] for a, _ in pairs], [b["name"] for _, b in pairs])
-        addr_cos = self._tfidf_cosine(
-            self.address_vectorizer, [a["address"] for a, _ in pairs], [b["address"] for _, b in pairs],
-        )
-        return np.column_stack([base, name_cos, addr_cos])
+        return np.column_stack([
+            fz(fuzz.token_sort_ratio, names_a, names_b),
+            fz(fuzz.token_set_ratio, names_a, names_b),
+            fz(fuzz.ratio, names_a, names_b),
+            base[:, 0], base[:, 1],
+            fz(fuzz.token_set_ratio, addrs_a, addrs_b),
+            base[:, 2:],
+            self._tfidf_cosine(self.name_vectorizer, names_a, names_b),
+            self._tfidf_cosine(self.address_vectorizer, addrs_a, addrs_b),
+        ])
 
 
 def build_pairs_labeled(
@@ -286,6 +296,7 @@ def train_classifier(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 200_000,
 ):
     """Build training pairs from train_ground_truth.tsv, engineer features,
     fit an XGBClassifier. Returns (clf, featurizer)."""
@@ -293,7 +304,7 @@ def train_classifier(
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
     return _train_classifier_on(
         s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df,
-        max_token_df_ratio, use_phonetic, extra_candidates,
+        max_token_df_ratio, use_phonetic, extra_candidates, max_train_entities=max_train_entities,
     )
 
 
@@ -303,6 +314,7 @@ def _train_classifier_on(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO, use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
     max_train_entities: int = 200_000,
+    candidates: dict[str, list[str]] | None = None,
 ):
     # ponytail: fixed entity sample keeps training to minutes on a 16GB box;
     # raise max_train_entities if a bigger machine wants more training data.
@@ -311,12 +323,14 @@ def _train_classifier_on(
         s1 = s1[s1["entity_id"].isin(set(gt["source1_entity_id"]))]
     truth = ground_truth_to_dict(gt)
 
-    candidates = block(
-        s1, s2, s3, max_candidates=max_candidates,
-        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    if candidates is None:
+        candidates = block(
+            s1, s2, s3, max_candidates=max_candidates,
+            max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+            use_phonetic=use_phonetic,
+        )
+        candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    candidates = {k: v for k, v in candidates.items() if k in truth}
 
     needed = {cid for ids in candidates.values() for cid in ids} | {m for ids in truth.values() for m in ids}
     s1_records = _records_by_id(s1)
@@ -333,6 +347,7 @@ def _train_classifier_on(
         max_negatives_per_entity=max_negatives_per_entity, seed=seed,
     )
 
+    _log(f"training on {len(pairs)} pairs")
     X = featurizer.build_features(pairs)
     y = np.array(labels)
 
@@ -346,6 +361,7 @@ def _train_classifier_on(
     clf = XGBClassifier(
         n_estimators=200, max_depth=4, learning_rate=0.1,
         eval_metric="logloss", random_state=seed,
+        device="cuda" if shutil.which("nvidia-smi") else "cpu",
     )
     clf.fit(X, y)
 
@@ -361,7 +377,16 @@ def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_siz
     s1_records = _records_by_id(s1, set(candidates))
     other_records = {**_records_by_id(s2, needed), **_records_by_id(s3, needed)}
 
+    scored: dict[str, list[tuple[str, float]]] = {}
     keys, pairs = [], []
+
+    def flush():
+        probs = clf.predict_proba(featurizer.build_features(pairs))[:, 1]
+        for (s1_id, cid), p in zip(keys, probs):
+            scored.setdefault(s1_id, []).append((cid, float(p)))
+        keys.clear()
+        pairs.clear()
+
     for s1_id, cand_ids in candidates.items():
         rec_a = s1_records.get(s1_id)
         if rec_a is None:
@@ -371,12 +396,10 @@ def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_siz
             if rec_b is not None:
                 keys.append((s1_id, cid))
                 pairs.append((rec_a, rec_b))
-
-    scored: dict[str, list[tuple[str, float]]] = {}
-    for start in range(0, len(pairs), batch_size):
-        probs = clf.predict_proba(featurizer.build_features(pairs[start:start + batch_size]))[:, 1]
-        for (s1_id, cid), p in zip(keys[start:start + batch_size], probs):
-            scored.setdefault(s1_id, []).append((cid, float(p)))
+        if len(pairs) >= batch_size:
+            flush()
+    if pairs:
+        flush()
     return scored
 
 
@@ -408,6 +431,7 @@ def local_validate(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 200_000,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -421,23 +445,33 @@ def local_validate(
     train_ids, val_ids = set(train_ids), set(val_ids)
 
     gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
+    if len(gt_train) > max_train_entities:
+        gt_train = gt_train.sample(n=max_train_entities, random_state=seed)
+    train_ids = set(gt_train["source1_entity_id"])
     s1_train = s1[s1["entity_id"].isin(train_ids)]
     s1_val = s1[s1["entity_id"].isin(val_ids)]
 
     truth_all = ground_truth_to_dict(gt)
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
-    clf, featurizer = _train_classifier_on(
-        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
-        max_candidates, max_token_df, max_token_df_ratio, use_phonetic, extra_candidates,
-    )
-
-    candidates = block(
-        s1_val, s2, s3, max_candidates=max_candidates,
+    # one blocking pass over train-sample + val S1: normalizing/exploding the
+    # ~10M-row pool is the expensive part, so don't do it twice
+    _log(f"blocking {len(s1_train)} train + {len(s1_val)} val entities")
+    all_candidates = block(
+        pd.concat([s1_train, s1_val], ignore_index=True), s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    all_candidates = load_and_merge_candidates(all_candidates, extra_candidates, max_candidates)
+    candidates = {k: all_candidates[k] for k in s1_val["entity_id"]}
+
+    _log("training")
+    clf, featurizer = _train_classifier_on(
+        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
+        max_candidates, max_token_df, max_token_df_ratio, use_phonetic, extra_candidates,
+        max_train_entities=max_train_entities, candidates=all_candidates,
+    )
+    del all_candidates
 
     # recall ceiling: how many val entities have all-or-no true matches
     # reachable within their blocked candidates
@@ -450,12 +484,13 @@ def local_validate(
     print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
+    _log("scoring val candidates")
     scored = predict_probs(clf, featurizer, candidates, s1_val, s2, s3)
+    exclusive = exclusive_assignment(scored)
     for threshold in thresholds:
-        matches = apply_threshold(scored, threshold)
-        predictions = {sid: set(v) for sid, v in matches.items()}
-        score = macro_f_beta(predictions, truth_val)
-        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
+        score = macro_f_beta({sid: set(v) for sid, v in apply_threshold(scored, threshold).items()}, truth_val)
+        score_x = macro_f_beta({sid: set(v) for sid, v in apply_threshold(exclusive, threshold).items()}, truth_val)
+        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}  exclusive={score_x:.4f}")
 
 
 def main():
@@ -463,7 +498,11 @@ def main():
     ap.add_argument("--dataset-root", default="dataset")
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
-    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--threshold", type=float, nargs="+", default=[0.9],
+        help="first value -> matching_results.tsv; extra values also written as "
+        "matching_results_<t>.tsv from the same scoring pass (0.9 best on local val)",
+    )
     ap.add_argument("--max-negatives-per-entity", type=int, default=5,
         help="cap on sampled negative candidates per source1 entity during training")
     ap.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
@@ -490,6 +529,14 @@ def main():
         "approach 03's embedding retrieval) into this approach's blocked candidates",
     )
     ap.add_argument(
+        "--max-train-entities", type=int, default=200_000,
+        help="S1 entities sampled for training (raise on a big-RAM box, e.g. Kaggle)",
+    )
+    ap.add_argument(
+        "--no-exclusive", action="store_true",
+        help="don't restrict each S2/S3 record to its single best-scoring S1 entity",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
@@ -500,11 +547,12 @@ def main():
     if args.local_validate:
         local_validate(
             args.dataset_root,
-            thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            thresholds=[0.3, 0.5, 0.7, 0.8, 0.85, 0.9, 0.92, 0.95, 0.97, 0.99],
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
             extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         return
 
@@ -516,6 +564,7 @@ def main():
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio, use_phonetic=use_phonetic,
             extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         if args.save_model:
             save_model(args.save_model, clf, featurizer)
@@ -530,15 +579,19 @@ def main():
         use_phonetic=use_phonetic,
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
-    matches = predict_matches(clf, featurizer, candidates, s1, s2, s3, args.threshold)
+    scored = predict_probs(clf, featurizer, candidates, s1, s2, s3)
+    if not args.no_exclusive:
+        scored = exclusive_assignment(scored)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
-    write_matching_results(out_dir / "matching_results.tsv", matches, all_s1_ids)
-
-    n_matched = sum(1 for v in matches.values() if v)
-    print(f"{n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match")
-    print(f"Wrote {out_dir / 'matching_results.tsv'} and {out_dir / 'candidate_pairs.tsv'}")
+    for i, threshold in enumerate(args.threshold):
+        matches = apply_threshold(scored, threshold)
+        name = "matching_results.tsv" if i == 0 else f"matching_results_{threshold}.tsv"
+        write_matching_results(out_dir / name, matches, all_s1_ids)
+        n_matched = sum(1 for v in matches.values() if v)
+        print(f"threshold={threshold}: {n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match -> {out_dir / name}")
+    print(f"Wrote {out_dir / 'candidate_pairs.tsv'}")
 
 
 if __name__ == "__main__":

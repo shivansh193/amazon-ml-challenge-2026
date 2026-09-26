@@ -65,3 +65,25 @@ def write_candidate_pairs(
     all_source1_ids: list[str],
 ) -> None:
     write_id_map(path, candidates, all_source1_ids, "source1_entity_id", "candidate_entity_ids")
+
+
+def exclusive_assignment(
+    scored: dict[str, list[tuple[str, float]]],
+) -> dict[str, list[tuple[str, float]]]:
+    """Keep each S2/S3 record only under the S1 entity that scored it highest.
+
+    In train ground truth every matched record belongs to exactly one S1
+    entity (7.6M matched ids, zero shared), so a record scored for several
+    S1s can be right for at most one of them -- dropping the rest is pure
+    precision gain under F_0.5. Apply to above-threshold (or all) scores.
+    """
+    best: dict[str, tuple[float, str]] = {}
+    for s1_id, pairs in scored.items():
+        for cid, score in pairs:
+            if cid not in best or score > best[cid][0]:
+                best[cid] = (score, s1_id)
+    return {
+        s1_id: kept
+        for s1_id, pairs in scored.items()
+        if (kept := [(cid, score) for cid, score in pairs if best[cid][1] == s1_id])
+    }

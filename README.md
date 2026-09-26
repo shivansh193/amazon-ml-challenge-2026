@@ -45,6 +45,39 @@ what, and how the 5 daily submissions are allocated.
 Everyone uses the same `shared/` helpers so local validation scores are
 apples-to-apples comparable across the 4 approaches.
 
+## Results so far
+
+Local validation = macro F_0.5 on a 20% held-out split of train (441,365
+Source-1 entities), via each approach's `--local-validate`.
+
+**Approach 2 (XGBoost on similarity features) is our best so far: 0.6238 at
+threshold 0.90.** Trained on a 200k-entity sample, 1.66M labelled pairs;
+the full validate run takes ~41 min and peaks at ~8.4GB RAM on a 16GB Mac.
+
+| threshold | 0.30 | 0.40 | 0.50 | 0.60 | 0.70 | 0.80 | **0.90** |
+|---|---|---|---|---|---|---|---|
+| macro F_0.5 | 0.5337 | 0.5501 | 0.5645 | 0.5790 | 0.5993 | 0.6205 | **0.6238** |
+
+Higher thresholds keep winning because F_0.5 weights precision 2x, so the
+default `--threshold` for approach 2 is now 0.9. A wider sweep (up to 0.99,
+500k training entities) is running on Kaggle via `kaggle_kernel_approach2/`.
+
+| Approach | Best macro F_0.5 | Threshold |
+|---|---|---|
+| 2: ML classifier | **0.6238** | 0.90 |
+| 1: rule-based fuzzy | 0.5240 | 0.82 |
+| 3: embeddings | in progress (Kaggle) | |
+| 4: cross-encoder | in progress (Kaggle, `kaggle_kernel_approach4/`) | |
+
+Blocking reaches the true matches for 76% of validation entities (up to 20
+candidates each), so that is the recall ceiling for approaches 1/2/4.
+
+Approaches 1, 2 and 4 also keep each S2/S3 record under only its
+best-scoring S1 entity (`--no-exclusive` to turn off): in train every
+matched record belongs to exactly one S1 entity. On validation it adds up
+to +0.01 at lower thresholds and ~+0.002 at the best one; it should help
+more on test, where all S1 entities compete for the same records.
+
 ## Setup
 
 ```bash

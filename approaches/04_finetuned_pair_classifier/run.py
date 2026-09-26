@@ -53,9 +53,11 @@ own held-out F_0.5 before spending a submission on it:
 import argparse
 import random
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
@@ -77,7 +79,7 @@ from shared.blocking import (  # noqa: E402
 )
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
-from shared.submission import write_candidate_pairs, write_matching_results  # noqa: E402
+from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
 
 DEFAULT_MODEL_NAME = "distilbert-base-uncased"
 DEFAULT_MAX_LENGTH = 64
@@ -229,8 +231,27 @@ def load_model(load_dir: str | Path):
                             f"(expected {meta_path.name} or {const_path.name})")
 
 
-def _records_for(df) -> dict[str, dict]:
+def _records_for(df, ids=None) -> dict[str, dict]:
+    """Normalized records, optionally only for `ids` (the full ~10M pool as
+    dicts is several GB -- callers pass just what they use)."""
+    if ids is not None:
+        df = df[df["entity_id"].isin(ids)]
     return records_lookup(normalize_records(df))
+
+
+def _device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+_T0 = time.time()
+
+
+def _log(msg: str) -> None:
+    print(f"[{time.time() - _T0:6.0f}s] {msg}", flush=True)
 
 
 def train_model(
@@ -246,6 +267,7 @@ def train_model(
     seed: int = 42,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 20_000,
 ):
     """Build training pairs from train_ground_truth.tsv, fine-tune a small
     encoder classifier. Returns (model_or_fallback, tokenizer_or_None)."""
@@ -254,7 +276,7 @@ def train_model(
     return _train_model_on(
         s1, s2, s3, gt, model_name, max_negatives_per_entity, max_candidates,
         max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed, use_phonetic,
-        extra_candidates,
+        extra_candidates, max_train_entities=max_train_entities,
     )
 
 
@@ -263,11 +285,15 @@ def _train_model_on(
     max_candidates: int, max_token_df: int, max_token_df_ratio: float,
     epochs: int, batch_size: int, lr: float, seed: int, use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 20_000,
+    candidates: dict[str, list[str]] | None = None,
 ):
+    # ponytail: entity sample sized for a laptop GPU (~1 epoch in minutes);
+    # raise max_train_entities on a real GPU box.
+    if len(gt) > max_train_entities:
+        gt = gt.sample(n=max_train_entities, random_state=seed)
+        s1 = s1[s1["entity_id"].isin(set(gt["source1_entity_id"]))]
     truth = ground_truth_to_dict(gt)
-
-    s1_records = _records_for(s1)
-    other_records = {**_records_for(s2), **_records_for(s3)}
 
     # NOTE: candidates here come from shared.blocking's token-overlap
     # pipeline, which was measured at a 29% recall ceiling on the real
@@ -275,36 +301,41 @@ def _train_model_on(
     # surfaces. build_pairs_labeled() still adds ground-truth positives even
     # when blocking misses them, so training signal isn't limited by that
     # ceiling, but *inference* candidates (predict_matches) are.
-    print(f"[04] blocking {len(s1)} source1 entities against {len(s2) + len(s3)} other records...", flush=True)
-    candidates = block(
-        s1, s2, s3, max_candidates=max_candidates,
-        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    print(f"[04] blocking done, {len(candidates)} candidate lists", flush=True)
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    if candidates is None:
+        _log(f"blocking {len(s1)} source1 entities against {len(s2) + len(s3)} other records")
+        candidates = block(
+            s1, s2, s3, max_candidates=max_candidates,
+            max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+            use_phonetic=use_phonetic,
+        )
+        candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+        _log(f"blocking done, {len(candidates)} candidate lists")
+    candidates = {k: v for k, v in candidates.items() if k in truth}
+
+    needed = {cid for ids in candidates.values() for cid in ids} | {m for ids in truth.values() for m in ids}
+    s1_records = _records_for(s1)
+    other_records = {**_records_for(s2, needed), **_records_for(s3, needed)}
 
     pairs, labels = build_pairs_labeled(
         candidates, truth, s1_records, other_records,
         max_negatives_per_entity=max_negatives_per_entity, seed=seed,
     )
-    print(f"[04] built {len(pairs)} training pairs ({sum(labels)} positive)", flush=True)
+    _log(f"built {len(pairs)} training pairs ({sum(labels)} positive)")
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    print(f"[04] tokenizer loaded: {model_name}", flush=True)
 
     if len(set(labels)) < 2:
         constant_label = labels[0] if labels else 0
         return _ConstantPairClassifier(constant_label), None
 
     model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = _device()
     model.to(device)
-    print(f"[04] model loaded on device: {device}", flush=True)
+    _log(f"fine-tuning on {len(pairs)} pairs, device={device}")
 
     dataset = PairDataset(pairs, labels, tokenizer)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    print(f"[04] starting training: {len(loader)} batches/epoch, {epochs} epochs", flush=True)
+    _log(f"starting training: {len(loader)} batches/epoch, {epochs} epochs")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model.train()
@@ -319,7 +350,7 @@ def _train_model_on(
             optimizer.step()
             total_loss += loss.item()
         avg_loss = total_loss / max(len(loader), 1)
-        print(f"epoch {epoch + 1}/{epochs}  avg loss={avg_loss:.4f}")
+        _log(f"epoch {epoch + 1}/{epochs}  avg loss={avg_loss:.4f}")
 
     model.eval()
     return model, tokenizer
@@ -342,7 +373,7 @@ def score_pairs(
         # degenerate-training fallback (_ConstantPairClassifier)
         return model.predict_proba(pairs)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = _device()
     model.to(device)
     model.eval()
 
@@ -362,42 +393,55 @@ def score_pairs(
     return np.concatenate(probs)
 
 
+def predict_probs(
+    model, tokenizer, candidates: dict[str, list[str]], s1, s2, s3, batch_size: int = 256,
+) -> dict[str, list[tuple[str, float]]]:
+    """Score every blocked candidate pair once, in large batches across
+    entities (not one tiny forward pass per entity).
+
+    Return dict[s1_entity_id, list[(candidate_id, probability)]].
+    """
+    needed = {cid for ids in candidates.values() for cid in ids}
+    s1_records = _records_for(s1, set(candidates))
+    other_records = {**_records_for(s2, needed), **_records_for(s3, needed)}
+
+    keys, pairs = [], []
+    for s1_id, cand_ids in candidates.items():
+        rec_a = s1_records.get(s1_id)
+        if rec_a is None:
+            continue
+        for cid in cand_ids:
+            rec_b = other_records.get(cid)
+            if rec_b is not None:
+                keys.append((s1_id, cid))
+                pairs.append((rec_a, rec_b))
+
+    _log(f"scoring {len(pairs)} pairs")
+    probs = score_pairs(model, tokenizer, pairs, batch_size=batch_size)
+    scored: dict[str, list[tuple[str, float]]] = {}
+    for (s1_id, cid), p in zip(keys, probs):
+        scored.setdefault(s1_id, []).append((cid, float(p)))
+    return scored
+
+
+def apply_threshold(scored: dict[str, list[tuple[str, float]]], threshold: float) -> dict[str, list[str]]:
+    matches: dict[str, list[str]] = {}
+    for s1_id, pair_scores in scored.items():
+        kept = [cid for cid, p in pair_scores if p >= threshold]
+        if kept:
+            matches[s1_id] = kept
+    return matches
+
+
 def predict_matches(
     model, tokenizer, candidates: dict[str, list[str]], s1, s2, s3,
-    threshold: float, batch_size: int = 32,
+    threshold: float, batch_size: int = 256,
 ) -> dict[str, list[str]]:
-    """Score every blocked candidate pair, keep those with predicted
-    probability >= threshold as matches.
+    """Keep blocked candidates with predicted probability >= threshold.
 
     Return dict[s1_entity_id, list[matched_entity_id]].
     """
-    s1_records = _records_for(s1)
-    other_records = {**_records_for(s2), **_records_for(s3)}
-
-    matches: dict[str, list[str]] = {}
-    for s1_id, cand_ids in candidates.items():
-        rec_a = s1_records.get(s1_id)
-        if rec_a is None or not cand_ids:
-            continue
-
-        pairs = []
-        valid_cand_ids = []
-        for cid in cand_ids:
-            rec_b = other_records.get(cid)
-            if rec_b is None:
-                continue
-            pairs.append((rec_a, rec_b))
-            valid_cand_ids.append(cid)
-
-        if not pairs:
-            continue
-
-        probs = score_pairs(model, tokenizer, pairs, batch_size=batch_size)
-        kept = [cid for cid, p in zip(valid_cand_ids, probs) if p >= threshold]
-        if kept:
-            matches[s1_id] = kept
-
-    return matches
+    return apply_threshold(predict_probs(model, tokenizer, candidates, s1, s2, s3, batch_size), threshold)
 
 
 def local_validate(
@@ -415,40 +459,54 @@ def local_validate(
     lr: float = 2e-5,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 20_000,
+    max_val_entities: int = 50_000,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, fine-tune
     ONLY on the train portion, block+predict on the val portion's source1
     entities, and for each threshold in the sweep print the macro F_0.5 plus
     the blocking recall ceiling (inherited from shared.blocking, not fixed
     by this approach -- see the module docstring)."""
-    print(f"[04] loading dataset from {dataset_root} ...", flush=True)
+    _log(f"loading dataset from {dataset_root}")
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
-    print(f"[04] loaded: s1={len(s1)} s2={len(s2)} s3={len(s3)} gt={len(gt)}", flush=True)
+    _log(f"loaded: s1={len(s1)} s2={len(s2)} s3={len(s3)} gt={len(gt)}")
 
     train_ids, val_ids = train_val_split(gt, val_fraction=val_fraction, seed=seed)
     train_ids, val_ids = set(train_ids), set(val_ids)
 
     gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
-    s1_train = s1[s1["entity_id"].isin(train_ids)]
+    if len(gt_train) > max_train_entities:
+        gt_train = gt_train.sample(n=max_train_entities, random_state=seed)
+    s1_train = s1[s1["entity_id"].isin(set(gt_train["source1_entity_id"]))]
+    # ponytail: cross-encoder scoring is ~20 pairs/entity through a
+    # transformer; a random val subsample keeps local validation to minutes
+    # on a laptop GPU. Scores stay comparable (same val split, random subset).
+    val_ids = sorted(val_ids)
+    if len(val_ids) > max_val_entities:
+        val_ids = random.Random(seed).sample(val_ids, max_val_entities)
+    val_ids = set(val_ids)
     s1_val = s1[s1["entity_id"].isin(val_ids)]
 
     truth_all = ground_truth_to_dict(gt)
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
-    print(f"[04] training on {len(s1_train)} source1 entities...", flush=True)
+    _log(f"blocking {len(s1_train)} train + {len(s1_val)} val entities")
+    all_candidates = block(
+        pd.concat([s1_train, s1_val], ignore_index=True), s2, s3, max_candidates=max_candidates,
+        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+        use_phonetic=use_phonetic,
+    )
+    all_candidates = load_and_merge_candidates(all_candidates, extra_candidates, max_candidates)
+    candidates = {k: all_candidates[k] for k in s1_val["entity_id"]}
+
     model, tokenizer = _train_model_on(
         s1_train, s2, s3, gt_train, model_name, max_negatives_per_entity,
         max_candidates, max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,
         use_phonetic, extra_candidates,
+        max_train_entities=max_train_entities, candidates=all_candidates,
     )
-
-    candidates = block(
-        s1_val, s2, s3, max_candidates=max_candidates,
-        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    del all_candidates
 
     candidate_sizes = [len(v) for v in candidates.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -461,11 +519,12 @@ def local_validate(
     print("   real training data; this approach scores blocked candidates, it does not fix blocking)")
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
+    scored = predict_probs(model, tokenizer, candidates, s1_val, s2, s3)
+    exclusive = exclusive_assignment(scored)
     for threshold in thresholds:
-        matches = predict_matches(model, tokenizer, candidates, s1_val, s2, s3, threshold, batch_size=batch_size)
-        predictions = {sid: set(v) for sid, v in matches.items()}
-        score = macro_f_beta(predictions, truth_val)
-        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}")
+        score = macro_f_beta({sid: set(v) for sid, v in apply_threshold(scored, threshold).items()}, truth_val)
+        score_x = macro_f_beta({sid: set(v) for sid, v in apply_threshold(exclusive, threshold).items()}, truth_val)
+        print(f"threshold={threshold:.2f}  macro F_0.5={score:.4f}  exclusive={score_x:.4f}")
 
 
 def main():
@@ -486,6 +545,10 @@ def main():
         help="effective token-drop cutoff is max(--max-token-df, this fraction * other-pool size)",
     )
     ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--max-train-entities", type=int, default=20_000,
+        help="S1 entities sampled for fine-tuning (raise on a real GPU)")
+    ap.add_argument("--max-val-entities", type=int, default=50_000,
+        help="--local-validate only: random val entities scored (cross-encoder scoring is the slow part)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--learning-rate", type=float, default=2e-5)
     ap.add_argument(
@@ -507,6 +570,10 @@ def main():
         "approach 03's embedding retrieval) into this approach's blocked candidates",
     )
     ap.add_argument(
+        "--no-exclusive", action="store_true",
+        help="don't restrict each S2/S3 record to its single best-scoring S1 entity",
+    )
+    ap.add_argument(
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
@@ -517,12 +584,13 @@ def main():
     if args.local_validate:
         local_validate(
             args.dataset_root,
-            thresholds=[0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            thresholds=[0.3, 0.5, 0.7, 0.8, 0.85, 0.9, 0.92, 0.95, 0.97, 0.99],
             model_name=args.model_name,
             max_negatives_per_entity=args.max_negatives_per_entity,
             max_candidates=args.max_candidates, max_token_df=args.max_token_df,
             max_token_df_ratio=args.max_token_df_ratio,
-            epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
+            epochs=args.epochs, max_train_entities=args.max_train_entities,
+            max_val_entities=args.max_val_entities, batch_size=args.batch_size, lr=args.learning_rate,
             use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
         )
         return
@@ -537,6 +605,7 @@ def main():
             max_token_df_ratio=args.max_token_df_ratio,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.learning_rate,
             use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
+            max_train_entities=args.max_train_entities,
         )
         if args.save_model:
             save_model(args.save_model, model, tokenizer)
@@ -551,9 +620,8 @@ def main():
         use_phonetic=use_phonetic,
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
-    matches = predict_matches(
-        model, tokenizer, candidates, s1, s2, s3, args.threshold, batch_size=args.batch_size,
-    )
+    scored = predict_probs(model, tokenizer, candidates, s1, s2, s3)
+    matches = apply_threshold(scored if args.no_exclusive else exclusive_assignment(scored), args.threshold)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)

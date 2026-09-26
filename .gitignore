@@ -38,3 +38,6 @@ CLAUDE.md
 output_*.txt
 *.log
 run_all.sh
+docs/HANDOFF.md
+docs/superpowers/
+/problem_statement.pdf
