@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 
 REPO = Path("/kaggle/working/repo")
-ARGS = ["--epochs", "1", "--batch-size", "64",
-        "--max-train-entities", "100000", "--max-val-entities", "100000"]
+ARGS = ["--epochs", "1", "--batch-size", "64", "--max-train-entities", "100000"]
+# "validate" = held-out F_0.5 sweep on train; "submit" = write test outputs + run the validator
+MODE = "validate"
 
 
 def find_dir(marker: str) -> Path:
@@ -34,12 +35,17 @@ def main():
     if not torch.cuda.is_available():
         sys.exit("no CUDA -- refusing to fine-tune on CPU")
 
-    result = subprocess.run(
-        [sys.executable, "-u", "approaches/04_finetuned_pair_classifier/run.py",
-         "--dataset-root", str(data), "--local-validate", *ARGS],
-        cwd=REPO,
-    )
-    sys.exit(result.returncode)
+    run = [sys.executable, "-u", "approaches/04_finetuned_pair_classifier/run.py", "--dataset-root", str(data), *ARGS]
+    if MODE == "validate":
+        sys.exit(subprocess.run(run + ["--local-validate", "--max-val-entities", "100000"], cwd=REPO).returncode)
+
+    out = Path("/kaggle/working/output")
+    subprocess.run(run + ["--split", "test", "--output-dir", str(out), "--threshold", "0.95", "0.9",
+                          "--save-model", "/kaggle/working/model"], cwd=REPO, check=True)
+    for matching in sorted(out.glob("matching_results*.tsv")):
+        print(f"validating {matching.name}", flush=True)
+        subprocess.run([sys.executable, "utils/validate_submission.py", "--matching", str(matching),
+                        "--candidate", str(out / "candidate_pairs.tsv"), "--test-dir", str(data / "test")], cwd=REPO)
 
 
 if __name__ == "__main__":

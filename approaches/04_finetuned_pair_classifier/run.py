@@ -59,7 +59,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 import joblib
@@ -143,32 +143,6 @@ def build_pairs_labeled(
             labels.append(0)
 
     return pairs, labels
-
-
-class PairDataset(Dataset):
-    """Tokenizes (record_a, record_b) pairs lazily, one per __getitem__ --
-    the DataLoader's batching (not this class) is what keeps training from
-    turning into a per-row Python loop through the model."""
-
-    def __init__(self, pairs, labels, tokenizer, max_length: int = DEFAULT_MAX_LENGTH):
-        self.pairs = pairs
-        self.labels = labels
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-
-    def __len__(self):
-        return len(self.pairs)
-
-    def __getitem__(self, idx):
-        rec_a, rec_b = self.pairs[idx]
-        text_a, text_b = build_pair_text(rec_a, rec_b)
-        enc = self.tokenizer(
-            text_a, text_b, truncation=True, padding="max_length",
-            max_length=self.max_length, return_tensors="pt",
-        )
-        item = {k: v.squeeze(0) for k, v in enc.items()}
-        item["labels"] = torch.tensor(self.labels[idx], dtype=torch.long)
-        return item
 
 
 class _ConstantPairClassifier:
@@ -333,10 +307,19 @@ def _train_model_on(
     model.to(device)
     _log(f"fine-tuning on {len(pairs)} pairs, device={device}")
 
-    dataset = PairDataset(pairs, labels, tokenizer)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    def collate(batch):
+        # tokenize a whole batch at once, padded to its longest pair (not max_length)
+        texts_a, texts_b = zip(*(build_pair_text(a, b) for (a, b), _ in batch))
+        enc = tokenizer(list(texts_a), list(texts_b), truncation=True, padding=True,
+                        max_length=DEFAULT_MAX_LENGTH, return_tensors="pt")
+        enc["labels"] = torch.tensor([y for _, y in batch], dtype=torch.long)
+        return enc
+
+    loader = DataLoader(list(zip(pairs, labels)), batch_size=batch_size, shuffle=True, collate_fn=collate)
     _log(f"starting training: {len(loader)} batches/epoch, {epochs} epochs")
 
+    use_amp = device == "cuda"  # fp16 on tensor cores; MPS/CPU stay fp32
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model.train()
     for epoch in range(epochs):
@@ -344,10 +327,11 @@ def _train_model_on(
         for batch in loader:
             batch = {k: v.to(device) for k, v in batch.items()}
             optimizer.zero_grad()
-            outputs = model(**batch)
-            loss = outputs.loss
-            loss.backward()
-            optimizer.step()
+            with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = model(**batch).loss
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             total_loss += loss.item()
         avg_loss = total_loss / max(len(loader), 1)
         _log(f"epoch {epoch + 1}/{epochs}  avg loss={avg_loss:.4f}")
@@ -376,25 +360,29 @@ def score_pairs(
     device = _device()
     model.to(device)
     model.eval()
+    use_amp = device == "cuda"
 
-    probs = []
-    with torch.no_grad():
-        for start in range(0, len(pairs), batch_size):
-            batch_pairs = pairs[start:start + batch_size]
-            texts_a, texts_b = zip(*(build_pair_text(a, b) for a, b in batch_pairs))
+    # Batch pairs of similar length together so each batch pads less; results
+    # are written back to their original positions.
+    texts = [build_pair_text(a, b) for a, b in pairs]
+    order = np.argsort([len(a) + len(b) for a, b in texts], kind="stable")
+    probs = np.empty(len(pairs), dtype=np.float32)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+        for start in range(0, len(order), batch_size):
+            idx = order[start:start + batch_size]
             enc = tokenizer(
-                list(texts_a), list(texts_b), truncation=True, padding=True,
-                max_length=max_length, return_tensors="pt",
+                [texts[i][0] for i in idx], [texts[i][1] for i in idx], truncation=True,
+                padding=True, max_length=max_length, return_tensors="pt",
             )
             enc = {k: v.to(device) for k, v in enc.items()}
-            logits = model(**enc).logits
-            batch_probs = torch.softmax(logits, dim=-1)[:, 1].cpu().numpy()
-            probs.append(batch_probs)
-    return np.concatenate(probs)
+            logits = model(**enc).logits.float()
+            probs[idx] = torch.softmax(logits, dim=-1)[:, 1].cpu().numpy()
+    return probs
 
 
 def predict_probs(
     model, tokenizer, candidates: dict[str, list[str]], s1, s2, s3, batch_size: int = 256,
+    chunk_size: int = 1_000_000,
 ) -> dict[str, list[tuple[str, float]]]:
     """Score every blocked candidate pair once, in large batches across
     entities (not one tiny forward pass per entity).
@@ -405,7 +393,19 @@ def predict_probs(
     s1_records = _records_for(s1, set(candidates))
     other_records = {**_records_for(s2, needed), **_records_for(s3, needed)}
 
+    scored: dict[str, list[tuple[str, float]]] = {}
     keys, pairs = [], []
+    n_done = 0
+
+    def flush():
+        nonlocal n_done
+        for (s1_id, cid), p in zip(keys, score_pairs(model, tokenizer, pairs, batch_size=batch_size)):
+            scored.setdefault(s1_id, []).append((cid, float(p)))
+        n_done += len(pairs)
+        _log(f"scored {n_done} pairs")
+        keys.clear()
+        pairs.clear()
+
     for s1_id, cand_ids in candidates.items():
         rec_a = s1_records.get(s1_id)
         if rec_a is None:
@@ -415,12 +415,10 @@ def predict_probs(
             if rec_b is not None:
                 keys.append((s1_id, cid))
                 pairs.append((rec_a, rec_b))
-
-    _log(f"scoring {len(pairs)} pairs")
-    probs = score_pairs(model, tokenizer, pairs, batch_size=batch_size)
-    scored: dict[str, list[tuple[str, float]]] = {}
-    for (s1_id, cid), p in zip(keys, probs):
-        scored.setdefault(s1_id, []).append((cid, float(p)))
+        if len(pairs) >= chunk_size:
+            flush()
+    if pairs:
+        flush()
     return scored
 
 
@@ -533,7 +531,11 @@ def main():
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/04_finetuned_pair_classifier")
     ap.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
-    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--threshold", type=float, nargs="+", default=[0.95],
+        help="first value -> matching_results.tsv; extra values also written as "
+        "matching_results_<t>.tsv from the same scoring pass (0.95 best on local val)",
+    )
     ap.add_argument(
         "--max-negatives-per-entity", type=int, default=5,
         help="cap on sampled negative candidates per source1 entity during training",
@@ -621,15 +623,18 @@ def main():
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(model, tokenizer, candidates, s1, s2, s3)
-    matches = apply_threshold(scored if args.no_exclusive else exclusive_assignment(scored), args.threshold)
+    if not args.no_exclusive:
+        scored = exclusive_assignment(scored)
 
     out_dir = Path(args.output_dir)
     write_candidate_pairs(out_dir / "candidate_pairs.tsv", candidates, all_s1_ids)
-    write_matching_results(out_dir / "matching_results.tsv", matches, all_s1_ids)
-
-    n_matched = sum(1 for v in matches.values() if v)
-    print(f"{n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match")
-    print(f"Wrote {out_dir / 'matching_results.tsv'} and {out_dir / 'candidate_pairs.tsv'}")
+    for i, threshold in enumerate(args.threshold):
+        matches = apply_threshold(scored, threshold)
+        name = "matching_results.tsv" if i == 0 else f"matching_results_{threshold}.tsv"
+        write_matching_results(out_dir / name, matches, all_s1_ids)
+        n_matched = sum(1 for v in matches.values() if v)
+        print(f"threshold={threshold}: {n_matched}/{len(all_s1_ids)} Source-1 entities got >=1 match -> {out_dir / name}")
+    print(f"Wrote {out_dir / 'candidate_pairs.tsv'}")
 
 
 if __name__ == "__main__":

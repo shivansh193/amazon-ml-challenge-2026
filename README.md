@@ -50,24 +50,37 @@ apples-to-apples comparable across the 4 approaches.
 Local validation = macro F_0.5 on a 20% held-out split of train (441,365
 Source-1 entities), via each approach's `--local-validate`.
 
-**Approach 2 (XGBoost on similarity features) is our best so far: 0.6238 at
-threshold 0.90.** Trained on a 200k-entity sample, 1.66M labelled pairs;
-the full validate run takes ~41 min and peaks at ~8.4GB RAM on a 16GB Mac.
+**Approach 4 (fine-tuned DistilBERT cross-encoder) is our best so far: 0.6935
+at threshold 0.95** (with exclusive assignment), vs 0.6274 for approach 2. Same
+blocking and recall ceiling, so the whole gain is better pair scoring. Kaggle
+T4 run (`kaggle_kernel_approach4/`): 1 epoch on 100k train entities (828k
+pairs, ~75 min), scored on a random 100k-entity slice of the same val split.
+
+| threshold | 0.30 | 0.50 | 0.70 | 0.80 | 0.85 | 0.90 | 0.92 | **0.95** | 0.97 | 0.99 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| macro F_0.5 (exclusive) | 0.6290 | 0.6486 | 0.6708 | 0.6808 | 0.6854 | 0.6900 | 0.6918 | **0.6935** | 0.6924 | 0.6779 |
+
+Approach 2 (XGBoost on similarity features) is next: 0.6274 at threshold 0.85
+(with exclusive assignment). Its first local run below: 200k-entity training
+sample, 1.66M labelled pairs, ~41 min and ~8.4GB peak RAM on a 16GB Mac.
 
 | threshold | 0.30 | 0.40 | 0.50 | 0.60 | 0.70 | 0.80 | **0.90** |
 |---|---|---|---|---|---|---|---|
 | macro F_0.5 | 0.5337 | 0.5501 | 0.5645 | 0.5790 | 0.5993 | 0.6205 | **0.6238** |
 
-Higher thresholds keep winning because F_0.5 weights precision 2x, so the
-default `--threshold` for approach 2 is now 0.9. A wider sweep (up to 0.99,
-500k training entities) is running on Kaggle via `kaggle_kernel_approach2/`.
+F_0.5 weights precision 2x, so high thresholds win. A wider sweep on Kaggle
+(`kaggle_kernel_approach2/`, 500k training entities, exclusive assignment on)
+puts the peak at **0.85: 0.6274** (0.90: 0.6244, 0.95: 0.5966, 0.99: 0.4602),
+so the default `--threshold` for approach 2 is 0.85. 500k training entities
+scored the same as 200k (0.6227 vs 0.6238 at 0.90), so more data isn't the
+lever -- features and blocking recall are.
 
 | Approach | Best macro F_0.5 | Threshold |
 |---|---|---|
-| 2: ML classifier | **0.6238** | 0.90 |
+| 4: cross-encoder | **0.6935** | 0.95 (exclusive) |
+| 2: ML classifier | 0.6274 | 0.85 (exclusive) |
 | 1: rule-based fuzzy | 0.5240 | 0.82 |
 | 3: embeddings | in progress (Kaggle) | |
-| 4: cross-encoder | in progress (Kaggle, `kaggle_kernel_approach4/`) | |
 
 Blocking reaches the true matches for 76% of validation entities (up to 20
 candidates each), so that is the recall ceiling for approaches 1/2/4.
