@@ -273,9 +273,10 @@ def test_batched_tfidf_cosine_matches_sklearn_and_probs_match_predictions():
     X = featurizer.build_features(pairs)
     for i, (a, b) in enumerate(pairs):
         v = featurizer.name_vectorizer.transform([a["name"], b["name"]])
-        assert abs(X[i, -2] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
+        assert abs(X[i, run.FEATURE_NAMES.index("name_tfidf_cosine")] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
         v = featurizer.address_vectorizer.transform([a["address"], b["address"]])
-        assert abs(X[i, -1] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
+        assert abs(X[i, run.FEATURE_NAMES.index("address_tfidf_cosine")] - cosine_similarity(v[0], v[1])[0, 0]) < 1e-9
+        assert X[i, run.FEATURE_NAMES.index("address_missing")] == float(not a["address"] or not b["address"])
 
     from rapidfuzz import fuzz
     for i, (a, b) in enumerate(pairs):

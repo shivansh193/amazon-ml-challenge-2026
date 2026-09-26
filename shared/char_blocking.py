@@ -55,6 +55,25 @@ def record_text(records: pd.DataFrame, fields: str = "name+address") -> pd.Serie
     return name + " " + records["address"].fillna("")
 
 
+_INDIC_SCRIPT_RE = r"[ऀ-ൿ]"
+
+
+def _char_topk(q_texts, p_texts, p_ids, k, max_df):
+    """Fit char-trigram TF-IDF on the pool, return each query's top-k pool ids."""
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    # max_df gets an absolute floor so small pools (tests, slices, the
+    # targeted sub-pools below) keep their trigrams; min_df stays 1 because a
+    # trigram seen in only one record (a typo variant, a single-record
+    # entity) is its most distinctive feature
+    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=1,
+                          max_df=max(int(max_df * len(p_texts)), 50), sublinear_tf=True,
+                          dtype=np.float32)
+    P = vec.fit_transform(p_texts)
+    Q = vec.transform(q_texts)
+    return [list(p_ids[cols]) for cols in topn(Q, P.T.tocsr(), k)]
+
+
 def char_block_candidates(
     s1: pd.DataFrame,
     s2: pd.DataFrame,
@@ -62,17 +81,26 @@ def char_block_candidates(
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     max_df: float = DEFAULT_MAX_DF,
     fields: str = "name+address",
+    extra_k: int = 3,
     **_token_blocking_kwargs,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] like block_candidates.
 
     Token-blocking keyword arguments (max_token_df, use_phonetic, ...) are
     accepted and ignored, so approaches can swap this in for block() as is.
-    """
-    from sklearn.feature_extraction.text import TfidfVectorizer
 
+    `extra_k` > 0 appends two targeted passes, found by reading validation
+    pairs the main pass missed: a name-only pass against records with an empty
+    address (3.3% of S2; their text is name-only, so name+address cosine
+    against a full S1 record is diluted), and an address-only pass against
+    records whose name is in an Indic script (the name carries no Latin
+    signal, e.g. "बॉम्बे इन्वेस्टमेंट प्रा. लि." at "E-287, New Delhi").
+    """
     s1_rec = normalize_records(s1)
     pool = pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True)
+    raw_names = pd.concat([s2["business_name"], s3["business_name"]], ignore_index=True)
+    pool["_no_address"] = pool["address"].fillna("").str.strip() == ""
+    pool["_indic_name"] = raw_names.fillna("").str.contains(_INDIC_SCRIPT_RE, regex=True).to_numpy()
     candidates: dict[str, list[str]] = {eid: [] for eid in s1_rec["entity_id"]}
 
     for country in s1_rec["country"].dropna().unique():
@@ -80,17 +108,16 @@ def char_block_candidates(
         p = pool[pool["country"] == country]
         if q.empty or p.empty:
             continue
-        # max_df gets an absolute floor so small pools (tests, slices) keep
-        # their trigrams; min_df stays 1 because a trigram seen in only one
-        # record (a typo variant, a single-record entity) is its most
-        # distinctive feature
-        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=1,
-                              max_df=max(int(max_df * len(p)), 50), sublinear_tf=True,
-                              dtype=np.float32)
-        P = vec.fit_transform(record_text(p, fields))
-        Q = vec.transform(record_text(q, fields))
-        p_ids = p["entity_id"].to_numpy()
-        for s1_id, cols in zip(q["entity_id"], topn(Q, P.T.tocsr(), max_candidates)):
-            candidates[s1_id] = list(p_ids[cols])
-        del P, Q
+        found = _char_topk(record_text(q, fields), record_text(p, fields),
+                           p["entity_id"].to_numpy(), max_candidates, max_df)
+        if extra_k > 0:
+            for sub, field in ((p[p["_no_address"]], "name"), (p[p["_indic_name"]], "address")):
+                if sub.empty:
+                    continue
+                q_text = q[field].fillna("") if field == "address" else record_text(q, "name")
+                p_text = sub[field].fillna("") if field == "address" else record_text(sub, "name")
+                extra = _char_topk(q_text, p_text, sub["entity_id"].to_numpy(), extra_k, max_df)
+                found = [list(dict.fromkeys(a + b)) for a, b in zip(found, extra)]
+        for s1_id, ids in zip(q["entity_id"], found):
+            candidates[s1_id] = ids
     return candidates

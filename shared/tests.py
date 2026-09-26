@@ -254,6 +254,33 @@ def test_char_blocking_retrieves_typo_that_word_blocking_misses():
     assert chars["A"] == ["r"], chars
 
 
+def test_char_blocking_targeted_passes_for_missing_address_and_indic_name():
+    """Real misses: "GILLI SOILEAU MUNIYIELD LLC" with an empty address, and a
+    Devanagari name at the S1 entity's exact address. With k=1 the main
+    name+address pass prefers a same-address or same-name distractor; the
+    targeted passes add the true record."""
+    import pandas as pd
+    from shared.char_blocking import char_block_candidates
+
+    cols = ["entity_id", "business_name", "business_address", "country"]
+    s1 = pd.DataFrame([
+        ("A", "Gilli Soileau Muniyield LLC", "6611 29th Avenue, Kenosha, WI", "US"),
+        ("B", "Bombay Investment Pvt Ltd", "E-287, Greater Kailash, New Delhi", "India"),
+    ], columns=cols)
+    s2 = pd.DataFrame([
+        ("rA", "GILLI SOILEAU MUNIYIELD LLC", "", "US"),
+        ("dA", "Kenosha Hardware", "6611 29th Avenue, Kenosha, WI", "US"),
+        ("rB", "बॉम्बे इन्वेस्टमेंट प्रा. लि.", "E-287, Greater Kailash, New Delhi", "India"),
+        ("dB", "Bombay Investment Pvt Ltd", "E-287, Greater Kailash, New Delhi", "India"),
+    ], columns=cols)
+    s3 = pd.DataFrame(columns=cols)
+
+    main_only = char_block_candidates(s1, s2, s3, max_candidates=1, extra_k=0)
+    assert main_only == {"A": ["dA"], "B": ["dB"]}, main_only
+    both = char_block_candidates(s1, s2, s3, max_candidates=1, extra_k=1)
+    assert "rA" in both["A"] and "rB" in both["B"], both
+
+
 def test_reverse_pass_recovers_record_crowded_out_by_forward_cap():
     """Forward ranking for A prefers n1 (shares A's rare name word "widgets");
     the true record r only shares A's address words, which are common on the
@@ -328,6 +355,7 @@ if __name__ == "__main__":
     test_placeholder_tokens_stripped_from_address()
     test_leading_zeros_stripped_from_address_numbers()
     test_char_blocking_retrieves_typo_that_word_blocking_misses()
+    test_char_blocking_targeted_passes_for_missing_address_and_indic_name()
     test_reverse_pass_recovers_record_crowded_out_by_forward_cap()
     test_name_address_row_and_series_normalization_agree()
     print("all shared/tests.py checks passed")

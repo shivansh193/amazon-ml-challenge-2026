@@ -81,6 +81,7 @@ FEATURE_NAMES = [
     "address_len_diff",
     "name_tfidf_cosine",
     "address_tfidf_cosine",
+    "address_missing",
 ]
 
 
@@ -189,6 +190,10 @@ class Featurizer:
             base[:, 2:],
             self._tfidf_cosine(self.name_vectorizer, names_a, names_b),
             self._tfidf_cosine(self.address_vectorizer, addrs_a, addrs_b),
+            # 3.3% of S2 records have an empty address; without this flag the
+            # model reads "missing" as "total mismatch" and a perfect name
+            # match scores 0.54 (seen on real validation pairs)
+            np.array([float(not a or not b) for a, b in zip(addrs_a, addrs_b)]),
         ])
 
 

@@ -1,0 +1,16 @@
+{
+  "id": "shivanshkalra/amazon-ml-2026-approach-4-char-test",
+  "title": "amazon-ml-2026-approach-4-char-test",
+  "code_file": "kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "shivanshkalra/amazon-ml-challenge-2026-data",
+    "shivanshkalra/amazon-ml-challenge-2026-code"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

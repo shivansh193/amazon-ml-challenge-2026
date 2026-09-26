@@ -25,6 +25,14 @@ ADDRESS_ABBREVIATIONS = {
     "ln": "lane", "dr": "drive", "ct": "court", "pl": "place",
     "hwy": "highway", "sq": "square", "ste": "suite",
     "n": "north", "s": "south", "e": "east", "w": "west",
+    # more USPS street suffixes seen in failing validation pairs ("260 FOREST
+    # TRL" vs "260 Forest Trail", "Windy Pt"); none collide with a state code
+    "trl": "trail", "pt": "point", "pkwy": "parkway", "cir": "circle",
+    "ter": "terrace", "ctr": "center", "twp": "township", "expy": "expressway",
+    "rte": "route", "hts": "heights", "jct": "junction", "lk": "lake",
+    "mtn": "mountain", "plz": "plaza", "rdg": "ridge", "vly": "valley",
+    "vlg": "village", "xing": "crossing", "frwy": "freeway", "tpke": "turnpike",
+    "crk": "creek", "cv": "cove", "gdn": "garden", "mdw": "meadow", "sta": "station",
     # US state postal codes -> full name (docs/DATA_PATTERNS_REPORT.md #1 --
     # by far the highest-frequency gap found: 45.5% of US ground-truth pairs
     # have one side spelled out and the other abbreviated, with zero token
