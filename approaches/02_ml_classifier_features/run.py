@@ -29,9 +29,11 @@ lands (see local_validate() below):
 import argparse
 import random
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from rapidfuzz import fuzz
 from sklearn.feature_extraction.text import TfidfVectorizer
 from xgboost import XGBClassifier
@@ -56,6 +58,13 @@ from shared.text_utils import normalize_address, normalize_name, tokenize  # noq
 # TF-IDF IDF stats from a random sample; fitting char n-grams on all ~12M
 # records needs far more RAM than a 16GB machine has, for no real gain.
 TFIDF_FIT_SAMPLE = 200_000
+
+_T0 = time.time()
+
+
+def _log(msg: str) -> None:
+    print(f"[{time.time() - _T0:6.0f}s] {msg}", flush=True)
+
 
 FEATURE_NAMES = [
     "name_token_sort_ratio",
@@ -87,9 +96,6 @@ def _normalize_record(row) -> dict:
         "name": norm_name,
         "address": norm_addr,
         "country": row.country.strip().lower(),
-        "name_tokens": set(tokenize(norm_name)),
-        "address_tokens": set(tokenize(norm_addr)),
-        "digit_tokens": set(_digit_tokens(norm_addr)),
     }
 
 
@@ -140,8 +146,10 @@ class Featurizer:
         name_a, name_b = record_a["name"], record_b["name"]
         addr_a, addr_b = record_a["address"], record_b["address"]
 
-        name_tokens_a, name_tokens_b = record_a["name_tokens"], record_b["name_tokens"]
-        addr_tokens_a, addr_tokens_b = record_a["address_tokens"], record_b["address_tokens"]
+        # token sets built per pair, not stored per record: storing them for
+        # millions of candidate records pushed peak memory past 20GB
+        name_tokens_a, name_tokens_b = set(tokenize(name_a)), set(tokenize(name_b))
+        addr_tokens_a, addr_tokens_b = set(tokenize(addr_a)), set(tokenize(addr_b))
 
         name_union = name_tokens_a | name_tokens_b
         name_jaccard = len(name_tokens_a & name_tokens_b) / len(name_union) if name_union else 1.0
@@ -149,7 +157,7 @@ class Featurizer:
         addr_union = addr_tokens_a | addr_tokens_b
         address_jaccard = len(addr_tokens_a & addr_tokens_b) / len(addr_union) if addr_union else 1.0
 
-        digit_overlap = 1.0 if (record_a["digit_tokens"] & record_b["digit_tokens"]) else 0.0
+        digit_overlap = 1.0 if set(_digit_tokens(addr_a)) & set(_digit_tokens(addr_b)) else 0.0
         country_match = 1.0 if record_a["country"] == record_b["country"] else 0.0
 
         max_name_len = max(len(name_a), len(name_b), 1)
@@ -303,6 +311,7 @@ def _train_classifier_on(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO, use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
     max_train_entities: int = 200_000,
+    candidates: dict[str, list[str]] | None = None,
 ):
     # ponytail: fixed entity sample keeps training to minutes on a 16GB box;
     # raise max_train_entities if a bigger machine wants more training data.
@@ -311,12 +320,14 @@ def _train_classifier_on(
         s1 = s1[s1["entity_id"].isin(set(gt["source1_entity_id"]))]
     truth = ground_truth_to_dict(gt)
 
-    candidates = block(
-        s1, s2, s3, max_candidates=max_candidates,
-        max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    if candidates is None:
+        candidates = block(
+            s1, s2, s3, max_candidates=max_candidates,
+            max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
+            use_phonetic=use_phonetic,
+        )
+        candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    candidates = {k: v for k, v in candidates.items() if k in truth}
 
     needed = {cid for ids in candidates.values() for cid in ids} | {m for ids in truth.values() for m in ids}
     s1_records = _records_by_id(s1)
@@ -333,6 +344,7 @@ def _train_classifier_on(
         max_negatives_per_entity=max_negatives_per_entity, seed=seed,
     )
 
+    _log(f"training on {len(pairs)} pairs")
     X = featurizer.build_features(pairs)
     y = np.array(labels)
 
@@ -361,7 +373,16 @@ def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_siz
     s1_records = _records_by_id(s1, set(candidates))
     other_records = {**_records_by_id(s2, needed), **_records_by_id(s3, needed)}
 
+    scored: dict[str, list[tuple[str, float]]] = {}
     keys, pairs = [], []
+
+    def flush():
+        probs = clf.predict_proba(featurizer.build_features(pairs))[:, 1]
+        for (s1_id, cid), p in zip(keys, probs):
+            scored.setdefault(s1_id, []).append((cid, float(p)))
+        keys.clear()
+        pairs.clear()
+
     for s1_id, cand_ids in candidates.items():
         rec_a = s1_records.get(s1_id)
         if rec_a is None:
@@ -371,12 +392,10 @@ def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_siz
             if rec_b is not None:
                 keys.append((s1_id, cid))
                 pairs.append((rec_a, rec_b))
-
-    scored: dict[str, list[tuple[str, float]]] = {}
-    for start in range(0, len(pairs), batch_size):
-        probs = clf.predict_proba(featurizer.build_features(pairs[start:start + batch_size]))[:, 1]
-        for (s1_id, cid), p in zip(keys[start:start + batch_size], probs):
-            scored.setdefault(s1_id, []).append((cid, float(p)))
+        if len(pairs) >= batch_size:
+            flush()
+    if pairs:
+        flush()
     return scored
 
 
@@ -408,6 +427,7 @@ def local_validate(
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
     extra_candidates: list[str] | None = None,
+    max_train_entities: int = 200_000,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, train the
     classifier ONLY on the train portion, block+predict on the val portion's
@@ -421,23 +441,33 @@ def local_validate(
     train_ids, val_ids = set(train_ids), set(val_ids)
 
     gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
+    if len(gt_train) > max_train_entities:
+        gt_train = gt_train.sample(n=max_train_entities, random_state=seed)
+    train_ids = set(gt_train["source1_entity_id"])
     s1_train = s1[s1["entity_id"].isin(train_ids)]
     s1_val = s1[s1["entity_id"].isin(val_ids)]
 
     truth_all = ground_truth_to_dict(gt)
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
-    clf, featurizer = _train_classifier_on(
-        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
-        max_candidates, max_token_df, max_token_df_ratio, use_phonetic, extra_candidates,
-    )
-
-    candidates = block(
-        s1_val, s2, s3, max_candidates=max_candidates,
+    # one blocking pass over train-sample + val S1: normalizing/exploding the
+    # ~10M-row pool is the expensive part, so don't do it twice
+    _log(f"blocking {len(s1_train)} train + {len(s1_val)} val entities")
+    all_candidates = block(
+        pd.concat([s1_train, s1_val], ignore_index=True), s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
-    candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
+    all_candidates = load_and_merge_candidates(all_candidates, extra_candidates, max_candidates)
+    candidates = {k: all_candidates[k] for k in s1_val["entity_id"]}
+
+    _log("training")
+    clf, featurizer = _train_classifier_on(
+        s1_train, s2, s3, gt_train, max_negatives_per_entity, seed,
+        max_candidates, max_token_df, max_token_df_ratio, use_phonetic, extra_candidates,
+        max_train_entities=max_train_entities, candidates=all_candidates,
+    )
+    del all_candidates
 
     # recall ceiling: how many val entities have all-or-no true matches
     # reachable within their blocked candidates
@@ -450,6 +480,7 @@ def local_validate(
     print(f"Blocking recall ceiling: {reachable}/{len(truth_val)} entities have all/no matches reachable")
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
+    _log("scoring val candidates")
     scored = predict_probs(clf, featurizer, candidates, s1_val, s2, s3)
     for threshold in thresholds:
         matches = apply_threshold(scored, threshold)
