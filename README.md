@@ -79,11 +79,28 @@ lever -- features and blocking recall are.
 |---|---|---|
 | 4: cross-encoder | **0.6935** | 0.95 (exclusive) |
 | 2: ML classifier | 0.6274 | 0.85 (exclusive) |
+| 3: embeddings | 0.5879 | 0.85 |
 | 1: rule-based fuzzy | 0.5240 | 0.82 |
-| 3: embeddings | in progress (Kaggle) | |
 
 Blocking reaches the true matches for 76% of validation entities (up to 20
 candidates each), so that is the recall ceiling for approaches 1/2/4.
+
+Approach 3 (`sentence-transformers/all-MiniLM-L6-v2` + FAISS HNSW, full-scale
+Kaggle T4 run, `--local-validate`) does its own embedding-based
+retrieval instead of `shared/blocking.py`, and its recall ceiling is far
+higher — **396,113/441,365 = 89.75%** of validation entities have their true
+match reachable, vs. 76% for the token-blocking approaches. Its F_0.5 is
+still the lowest of the trained approaches, though, because the match
+decision is just a raw cosine-similarity cutoff, not a learned classifier —
+full threshold sweep: 0.60→0.157, 0.65→0.177, 0.70→0.247, 0.75→0.373,
+0.80→0.506, 0.85→**0.588**, 0.90→0.582.
+
+**Worth trying**: approach 3 solves recall (89.75% ceiling), approach 4
+solves precision (best F_0.5 of any approach on what blocking gives it) —
+having approach 4's trained classifier rescore approach 3's higher-recall
+candidate set (classic retrieve-then-rerank) could beat both approaches
+run independently, since neither the recall ceiling nor the classifier
+quality would be the limiting factor anymore.
 
 Approaches 1, 2 and 4 also keep each S2/S3 record under only its
 best-scoring S1 entity (`--no-exclusive` to turn off): in train every
