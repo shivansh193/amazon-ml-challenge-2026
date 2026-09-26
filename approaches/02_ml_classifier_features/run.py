@@ -499,9 +499,9 @@ def main():
     ap.add_argument("--split", default="test", choices=["train", "test"])
     ap.add_argument("--output-dir", default="output/02_ml_classifier_features")
     ap.add_argument(
-        "--threshold", type=float, nargs="+", default=[0.9],
+        "--threshold", type=float, nargs="+", default=[0.85],
         help="first value -> matching_results.tsv; extra values also written as "
-        "matching_results_<t>.tsv from the same scoring pass (0.9 best on local val)",
+        "matching_results_<t>.tsv from the same scoring pass (0.85 best on local val)",
     )
     ap.add_argument("--max-negatives-per-entity", type=int, default=5,
         help="cap on sampled negative candidates per source1 entity during training")

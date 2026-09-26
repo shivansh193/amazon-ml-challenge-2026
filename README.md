@@ -58,13 +58,16 @@ the full validate run takes ~41 min and peaks at ~8.4GB RAM on a 16GB Mac.
 |---|---|---|---|---|---|---|---|
 | macro F_0.5 | 0.5337 | 0.5501 | 0.5645 | 0.5790 | 0.5993 | 0.6205 | **0.6238** |
 
-Higher thresholds keep winning because F_0.5 weights precision 2x, so the
-default `--threshold` for approach 2 is now 0.9. A wider sweep (up to 0.99,
-500k training entities) is running on Kaggle via `kaggle_kernel_approach2/`.
+F_0.5 weights precision 2x, so high thresholds win. A wider sweep on Kaggle
+(`kaggle_kernel_approach2/`, 500k training entities, exclusive assignment on)
+puts the peak at **0.85: 0.6274** (0.90: 0.6244, 0.95: 0.5966, 0.99: 0.4602),
+so the default `--threshold` for approach 2 is 0.85. 500k training entities
+scored the same as 200k (0.6227 vs 0.6238 at 0.90), so more data isn't the
+lever -- features and blocking recall are.
 
 | Approach | Best macro F_0.5 | Threshold |
 |---|---|---|
-| 2: ML classifier | **0.6238** | 0.90 |
+| 2: ML classifier | **0.6274** | 0.85 (exclusive) |
 | 1: rule-based fuzzy | 0.5240 | 0.82 |
 | 3: embeddings | in progress (Kaggle) | |
 | 4: cross-encoder | in progress (Kaggle, `kaggle_kernel_approach4/`) | |
