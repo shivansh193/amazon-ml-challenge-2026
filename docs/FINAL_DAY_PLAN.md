@@ -1,0 +1,112 @@
+# Final day plan — 27 Sep 2026
+
+Deadline: **~23:35 IST 27 Sep** (leaderboard countdown read 20h25m at ~03:10).
+Freeze new work by ~21:00; final upload by ~23:00.
+Top-10 cutoff is ~0.990 and still rising. Leaderboard shows us at 0.6227.
+
+## Where we are (04:30)
+
+All numbers are macro F_0.5 on held-out train entities. Local validation has
+matched the leaderboard exactly (0.62 local = 0.62 leaderboard), and a 60k
+slice matched full scale (0.6709 slice vs 0.6725 full), so trust these.
+
+| Setup | F_0.5 | Best threshold |
+|---|---|---|
+| Approach 2, word-token retrieval (full 441k val) | 0.6725 | 0.70 |
+| Approach 2, char retrieval v1 | 0.8433 | 0.70 |
+| Approach 2, char v2 (+address_missing, targeted passes, street abbrevs) | 0.8495 | 0.70 |
+| Approach 2, char v3 (+house-number, number-jaccard, partial-name, address-ratio) | 0.8815 | 0.70 |
+| **Approach 4 cross-encoder, char retrieval** (1 epoch, 100k train entities) | **0.9095** | **0.80–0.85** |
+
+Fallback already saved by Shivansh: approach 4 on word-token retrieval (~0.69).
+
+## What changed our score (the story)
+
+1. **Root cause:** every approach retrieved candidates by exact whole-word
+   match, but the noise is character-level ("Cfusotm" for "Custom",
+   "5OFTAWRE", "004789" for "4789"). R0 showed ~97% of lost score was recall.
+   `shared/char_blocking.py` (char-trigram TF-IDF per country, top-k cosine)
+   fixed it: pair recall 65.5% -> 85.8%, F_0.5 0.67 -> 0.84.
+2. **Scorer features:** `digit_overlap` ignored numbers under 4 digits, so
+   house numbers were invisible. New features: +0.030.
+3. **Cross-encoder** on char candidates: +0.03 over approach 2 v3.
+
+Dead ends (measured, don't redo): embedded phone/postal/domain keys (R2,
+8-51% precise), margin-gated decoding (R3, +0.0003), sibling clustering
+(-0.001 to -0.26), reverse word-token pass (+0.7-1.9pt recall), six extra
+XGBoost features (char cosine, Jaro-Winkler, rank, gap-to-best, address
+partial/sort, source flag: all within +/-0.001).
+
+**Ceiling:** a perfect scorer on the v1 top-20 candidates scores 0.938
+(oracle). Past that, gains must come from retrieval.
+
+## Runs in flight (Kaggle account `shivanshkalra`)
+
+| Kernel | Produces | Use |
+|---|---|---|
+| `amazon-ml-2026-approach-4-char-test` (GPU) | test submissions at 0.7/0.5/0.6/0.8/0.9/0.95 + `test_scores.pkl` + model | **Submit `matching_results_0.8.tsv` + `candidate_pairs.tsv`** (validated 0.9095) |
+| `amazon-ml-2026-approach-2-char-test-v3` | approach 2 v3 test submission | backup; `matching_results.tsv` (0.70), ~0.88 |
+| `amazon-ml-2026-approach-2-char-test` / `-v2` | older approach 2 char submissions | superseded by v3 |
+| `amazon-ml-2026-char-variants` | pair recall + oracle for top-20/30/40, max_df 0.01/0.03, targeted passes | picks retrieval settings |
+| local: `scripts/retrieval_lab.py` | same for weighted name/address, 3-4-grams, reverse union | picks retrieval settings |
+
+Download outputs:
+
+```bash
+kaggle kernels output shivanshkalra/amazon-ml-2026-approach-4-char-test -p output/a4_char
+python utils/validate_submission.py --matching output/a4_char/output/matching_results_0.8.tsv --candidate output/a4_char/output/candidate_pairs.tsv --test-dir dataset/test
+```
+
+Read a kernel's log (works mid-run for `-f`, bound it with `timeout`):
+
+```bash
+timeout 60 kaggle kernels logs -f shivanshkalra/amazon-ml-2026-char-variants
+```
+
+## Plan for the final cycle, in order
+
+1. **Submit approach 4 char (`matching_results_0.8.tsv`) as soon as it lands.**
+   Run the format checker first. That locks in ~0.91.
+2. **Pick retrieval settings** from `char-variants` + the local retrieval lab:
+   choose whichever raises the oracle most at a candidate count we can afford
+   (approach 4 scoring time scales with candidates). Update the defaults in
+   `shared/char_blocking.py`, run `python -m shared.tests`, push.
+3. **Final approach 4 run with the better retrieval.** Consider 2 epochs
+   and/or 200k train entities if time allows (approach 4 test took 5+ hours
+   on Kaggle; start by ~12:00). Use AWS in parallel if Kaggle is slow.
+4. **Ensemble approach 2 v3 + approach 4 (optional, only if validated).**
+   Needs both models' scores on the same validation entities: add a
+   `--dump-scores` to approach 4's `local_validate`, and use
+   `scripts/decoding_lab.py` scores for approach 2. Average probabilities,
+   pick the threshold on validation. On test: approach 4 already dumps
+   `test_scores.pkl`; approach 2's test path needs the same dump flag.
+5. Freeze ~21:00. Submit the best validated file by ~23:00.
+
+## AWS (approved)
+
+- CLI logged in as **root**, account 047719641022, region us-east-1. The
+  user approved using root: the account has test credits only, no billing
+  details.
+- **The user uploads the dataset to S3 themselves** (competition data; not an
+  upload Claude does):
+  ```bash
+  aws s3 mb s3://amlc2026-cavemen
+  aws s3 cp dataset s3://amlc2026-cavemen/dataset --recursive
+  ```
+- Launch instances with `--instance-initiated-shutdown-behavior terminate`
+  and `shutdown -h +<minutes>` in user-data so they die on their own.
+  Candidates: c6i.8xlarge (32 vCPU, 64GB, ~$1.36/h) for approach 2;
+  g5.xlarge/g5.2xlarge (A10G, ~$1-1.2/h) for approach 4. Quote instance,
+  cost and runtime to the user before launching.
+
+## Working rules
+
+- No AI co-author/attribution lines in commits or PR descriptions.
+- Kaggle allows 5 concurrent CPU sessions. After `kaggle datasets version`,
+  sleep ~20s then poll `kaggle datasets status` until `ready` before pushing
+  a kernel, or it can mount the previous code version.
+- Code dataset `shivanshkalra/amazon-ml-challenge-2026-code` is built from
+  `kaggle_code_staging/` (robocopy /MIR of shared, approaches, scripts,
+  utils + requirements-common.txt).
+- The laptop has 16GB RAM with ~4GB free: heavy jobs go to Kaggle.
+- `--retrieval char` switches approaches 2 and 4 to char retrieval.
