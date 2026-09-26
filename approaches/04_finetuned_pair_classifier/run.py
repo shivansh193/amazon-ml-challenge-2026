@@ -595,6 +595,12 @@ def main():
     )
     ap.add_argument("--dump-scores", default=None, help="pickle the raw per-pair test scores here")
     ap.add_argument(
+        "--shard", default=None,
+        help="i/n: score only Source-1 entities whose crc32(id) %% n == i, so the test set can be "
+        "split across machines; merge with scripts/merge_shards.py (exclusive assignment must "
+        "run after merging, so pass --dump-scores)",
+    )
+    ap.add_argument(
         "--retrieval", choices=["token", "char"], default="token",
         help="candidate retrieval: word-token blocking, or char-trigram TF-IDF "
         "(shared/char_blocking.py, robust to the typo noise that token blocking misses)",
@@ -637,6 +643,11 @@ def main():
 
     data = load_split(args.dataset_root, args.split)
     s1, s2, s3 = data["source1"], data["source2"], data["source3"]
+    if args.shard:
+        import zlib
+        i, n = map(int, args.shard.split("/"))
+        s1 = s1[s1["entity_id"].map(lambda e: zlib.crc32(e.encode()) % n == i)]
+        print(f"shard {i}/{n}: {len(s1)} Source-1 entities")
     all_s1_ids = list(s1["entity_id"])
 
     candidates = block(

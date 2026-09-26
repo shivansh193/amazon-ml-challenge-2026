@@ -74,6 +74,21 @@ timeout 60 kaggle kernels logs -f shivanshkalra/amazon-ml-2026-char-variants
 3. **Final approach 4 run with the better retrieval.** Consider 2 epochs
    and/or 200k train entities if time allows (approach 4 test took 5+ hours
    on Kaggle; start by ~12:00). Use AWS in parallel if Kaggle is slow.
+   **Wider candidates make test scoring slower** (approach 4 already takes
+   5+ hours at ~26 candidates/entity), so score the test set in shards in
+   parallel, reusing the trained model saved by the test kernel
+   (`/kaggle/working/model`):
+   ```bash
+   python approaches/04_finetuned_pair_classifier/run.py --dataset-root <data> --split test --retrieval char \
+       --load-model <model_dir> --shard 0/4 --dump-scores s0.pkl --output-dir out0 --threshold 0.8
+   # ... shards 1/4, 2/4, 3/4 on other GPUs (2 on Kaggle at once, more on AWS)
+   python scripts/merge_shards.py --scores s0.pkl s1.pkl s2.pkl s3.pkl \
+       --candidates out0/candidate_pairs.tsv out1/candidate_pairs.tsv out2/candidate_pairs.tsv out3/candidate_pairs.tsv \
+       --test-dir dataset/test --output-dir output/merged --thresholds 0.8 0.85 0.9 0.7
+   ```
+   The merge applies exclusive assignment across all shards (a record's
+   competing entities can sit in different shards), so shards must use
+   `--dump-scores`.
 4. **Ensemble approach 2 v3 + approach 4 (optional, only if validated).**
    Needs both models' scores on the same validation entities: add a
    `--dump-scores` to approach 4's `local_validate`, and use
