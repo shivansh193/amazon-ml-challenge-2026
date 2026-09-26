@@ -133,7 +133,13 @@ def main():
         for w in (0.5, 0.65):
             hits = topn(sp.hstack([w * Qn, (1 - w) * Qa]).tocsr(), PT, 40)
             lists.setdefault(f"weighted w={w}", {}).update(zip(qids, (list(pids[h]) for h in hits)))
-        del Pn, Pa, PT
+        del PT
+        # single-field passes over the full pool: sampled misses fail on ONE
+        # field (junk/Indic name with a good address, empty or partial address)
+        for label, Qf, Pf in (("name-only", Qn, Pn), ("address-only", Qa, Pa)):
+            hits = topn(Qf, Pf.T.tocsr(), 40)
+            lists.setdefault(label, {}).update(zip(qids, (list(pids[h]) for h in hits)))
+        del Pn, Pa
         gc.collect()
         _log(f"{country} weighted done")
 
@@ -152,6 +158,26 @@ def main():
     for k in (1, 2, 3):
         merged = {s: list(dict.fromkeys(base.get(s, []) + rev[k].get(s, []))) for s in truth}
         report(f"concat 3-gram top-20 + reverse top-{k}", merged)
+
+    def union(parts):
+        return {s: list(dict.fromkeys(x for label, k in parts for x in lists[label].get(s, [])[:k]))
+                for s in truth}
+
+    print("\n=== unions (the cross-encoder decides; these only widen candidates) ===")
+    for main in ("concat 3-gram", "weighted w=0.5"):
+        for side_k in (5, 10, 20):
+            report(f"{main} 20 + name {side_k} + addr {side_k}",
+                   union([(main, 20), ("name-only", side_k), ("address-only", side_k)]))
+        report(f"{main} 40 + name 20 + addr 20",
+               union([(main, 40), ("name-only", 20), ("address-only", 20)]))
+    everything = union([("concat 3-gram", 40), ("concat 3-4-gram", 40), ("weighted w=0.5", 40),
+                        ("weighted w=0.65", 40), ("name-only", 40), ("address-only", 40)])
+    for k, recs in rev.items():
+        if k == 3:
+            for s, extra in recs.items():
+                if s in everything:
+                    everything[s] = list(dict.fromkeys(everything[s] + extra))
+    report("EVERYTHING (all passes top-40 + reverse 3)", everything)
 
 
 if __name__ == "__main__":
