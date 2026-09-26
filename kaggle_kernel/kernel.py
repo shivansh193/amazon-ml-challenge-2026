@@ -30,13 +30,33 @@ def unpack_code():
 
 
 def install_deps():
-    # torch is already provided (GPU-matched) by the Kaggle image -- do not
-    # reinstall it, just add what approaches 3/4 need on top of it.
+    # torch is already provided (GPU-matched) by the Kaggle image. A plain
+    # `pip install sentence-transformers` lets pip's resolver decide it needs
+    # a different torch to satisfy version constraints and silently swaps in
+    # a generic (often CPU-only) wheel -- this is exactly what happened on a
+    # prior run here: the embedding step ran for hours with no result, while
+    # a local benchmark on a much weaker laptop GPU cleared the same amount
+    # of work in under an hour. --no-deps on the torch-adjacent packages
+    # keeps Kaggle's existing torch untouched; faiss-cpu/datasets don't
+    # depend on torch so install normally.
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q",
-         "sentence-transformers", "faiss-cpu", "transformers", "datasets"],
+        [sys.executable, "-m", "pip", "install", "-q", "--no-deps",
+         "sentence-transformers", "transformers"],
         check=True,
     )
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "faiss-cpu", "datasets"],
+        check=True,
+    )
+
+    import torch
+    print(f"torch {torch.__version__}, cuda available: {torch.cuda.is_available()}")
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA not available after installing deps -- torch was likely "
+            "replaced by pip. Failing loudly instead of silently running on "
+            "CPU for hours."
+        )
 
 
 def find_mount(expected_name: str) -> Path:

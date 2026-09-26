@@ -104,12 +104,17 @@ def make_sentence_transformer_embed_fn(model_name: str, batch_size: int = DEFAUL
     from sentence_transformers import SentenceTransformer
 
     model = SentenceTransformer(model_name)
+    print(f"[embed] model device: {model.device}", flush=True)
 
     def embed_fn(texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, model.get_sentence_embedding_dimension()), dtype=np.float32)
+        # show_progress_bar=True: at millions-of-records scale this is the
+        # only visibility into whether encoding is progressing or stalled --
+        # a silent single blocking call here previously made a stalled/
+        # CPU-fallback run indistinguishable from a slow-but-healthy one.
         return np.asarray(
-            model.encode(texts, batch_size=batch_size, show_progress_bar=False, convert_to_numpy=True),
+            model.encode(texts, batch_size=batch_size, show_progress_bar=True, convert_to_numpy=True),
             dtype=np.float32,
         )
 
