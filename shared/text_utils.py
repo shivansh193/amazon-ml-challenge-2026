@@ -67,6 +67,16 @@ COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS = {
     "india": {"tn": "tamil nadu", "ga": "goa", "or": "odisha"},
 }
 
+# One alternation pass instead of one regex pass per abbreviation: with ~85
+# entries the per-entry loop was ~92% of address normalization time (~20 min
+# over the 12.5M-record pool). Equivalent because no expansion is itself a key.
+def _alternation(words) -> re.Pattern:
+    return re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, words), key=len, reverse=True)) + r")\b")
+
+
+_ADDRESS_ABBR_RE = _alternation(ADDRESS_ABBREVIATIONS)
+_COUNTRY_ABBR_RES = {c: _alternation(m) for c, m in COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.items()}
+
 # Literal placeholder tokens that carry no address signal
 # (docs/DATA_PATTERNS_REPORT.md #10).
 PLACEHOLDER_PATTERN = re.compile(r"\bn\s*/\s*a\b|\b(?:null|none|nil)\b", re.IGNORECASE)
@@ -367,18 +377,15 @@ def normalize_address_series(addresses, countries=None):
     a = a.str.replace("&", " and ", regex=False)
     a = a.str.replace(r"[^\w\s]", " ", regex=True)
     a = a.str.replace(r"\s+", " ", regex=True).str.strip()
-    # expand abbreviations token-by-token (still vectorized: one regex pass per abbrev)
-    for abbr, full in ADDRESS_ABBREVIATIONS.items():
-        a = a.str.replace(rf"\b{abbr}\b", full, regex=True)
+    a = a.str.replace(_ADDRESS_ABBR_RE, lambda m: ADDRESS_ABBREVIATIONS[m.group(0)], regex=True)
     if countries is not None:
         norm_countries = countries.astype(str).str.strip().str.lower()
         for country_key, overrides in COUNTRY_SPECIFIC_ADDRESS_ABBREVIATIONS.items():
             mask = (norm_countries == country_key).to_numpy()
             if not mask.any():
                 continue
-            subset = a[mask]
-            for abbr, full in overrides.items():
-                subset = subset.str.replace(rf"\b{abbr}\b", full, regex=True)
             a = a.copy()
-            a[mask] = subset
+            a[mask] = a[mask].str.replace(
+                _COUNTRY_ABBR_RES[country_key], lambda m, o=overrides: o[m.group(0)], regex=True,
+            )
     return a
