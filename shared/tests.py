@@ -229,6 +229,31 @@ def test_placeholder_tokens_stripped_from_address():
     assert "null" not in b.split(), b
 
 
+def test_reverse_pass_recovers_record_crowded_out_by_forward_cap():
+    """Forward ranking for A prefers n1 (shares A's rare name word "widgets");
+    the true record r only shares A's address words, which are common on the
+    record side. Ranked from r's side, A is clearly r's best S1 entity."""
+    import pandas as pd
+    from shared.blocking import block_candidates
+
+    cols = ["entity_id", "business_name", "business_address", "country"]
+    s1 = pd.DataFrame([
+        ("A", "zephyr widgets", "oak lane", "US"),
+        ("C", "zephyr widgets", "pine road", "US"),
+    ], columns=cols)
+    s2 = pd.DataFrame(
+        [("n1", "zephyr widgets", "pine road", "US"), ("r", "zephyr", "oak lane", "US")]
+        + [(f"f{i}", f"filler{i}", "oak lane", "US") for i in range(5)],
+        columns=cols,
+    )
+    s3 = pd.DataFrame(columns=cols)
+
+    forward = block_candidates(s1, s2, s3, max_candidates=1, use_phonetic=False)
+    assert forward["A"] == ["n1"], forward
+    both = block_candidates(s1, s2, s3, max_candidates=1, use_phonetic=False, reverse_top_k=1)
+    assert both["A"] == ["r"], both
+
+
 def test_name_address_row_and_series_normalization_agree():
     """The vectorized *_series functions duplicate _clean()'s logic rather
     than calling it (required for real-scale performance) -- this guards
@@ -275,5 +300,6 @@ if __name__ == "__main__":
     test_dba_marker_keeps_real_suffix_name()
     test_short_digit_address_tokens_join_the_word_pool()
     test_placeholder_tokens_stripped_from_address()
+    test_reverse_pass_recovers_record_crowded_out_by_forward_cap()
     test_name_address_row_and_series_normalization_agree()
     print("all shared/tests.py checks passed")

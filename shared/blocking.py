@@ -286,6 +286,7 @@ def block_candidates(
     max_token_df: int = DEFAULT_MAX_TOKEN_DF,
     max_token_df_ratio: float = DEFAULT_MAX_TOKEN_DF_RATIO,
     use_phonetic: bool = True,
+    reverse_top_k: int = 0,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] from Source 2 + 3.
 
@@ -297,6 +298,14 @@ def block_candidates(
     tokens -- the recall net for transliteration/typo variants that share no
     exact token with the true match. Disable it only if the extra explode+join
     pass does not fit in memory on your machine.
+
+    `reverse_top_k` > 0 adds a record-side pass: each S2/S3 record keeps its
+    own top-k S1 entities, and those go to the front of the S1 entity's list.
+    The forward cap is per S1 entity, so an entity made of common tokens gets
+    its true records crowded out by same-token noise; ranked from the
+    record's side the S1 pool is deduplicated and ~5x smaller, and each
+    record belongs to at most one S1 entity. Only meaningful when `s1` is the
+    full Source-1 pool (as at test time), not a validation subset.
     """
     s1_records = normalize_records(s1)
     other_records = pd.concat([normalize_records(s2), normalize_records(s3)], ignore_index=True)
@@ -319,6 +328,11 @@ def block_candidates(
     text_matches = _capped_join(
         s1_text_tokens, other_text_tokens, max_token_df, max_candidates, max_token_df_ratio,
     )
+    reverse_matches = None
+    if reverse_top_k > 0:
+        reverse_matches = _capped_join(
+            other_text_tokens, s1_text_tokens, max_token_df, reverse_top_k, max_token_df_ratio,
+        ).rename(columns={"entity_id_s1": "entity_id_other", "entity_id_other": "entity_id_s1"})
     # Free these before building the (separately large) digit-token frames --
     # on a memory-constrained machine, letting a ~10M-row-derived exploded
     # frame sit alive while building another one on top of it is how a join
@@ -352,6 +366,9 @@ def block_candidates(
     candidates: dict[str, list[str]] = {eid: [] for eid in s1_records["entity_id"]}
     for eid, group in text_matches.groupby("entity_id_s1")["entity_id_other"]:
         candidates[eid] = list(group)
+    if reverse_matches is not None:
+        for eid, group in reverse_matches.groupby("entity_id_s1")["entity_id_other"]:
+            candidates[eid] = list(dict.fromkeys(list(group) + candidates[eid]))[:max_candidates]
     for eid, group in digit_matches.groupby("entity_id_s1")["entity_id_other"]:
         merged_ids = list(dict.fromkeys(candidates.get(eid, []) + list(group)))[:max_candidates]
         candidates[eid] = merged_ids
