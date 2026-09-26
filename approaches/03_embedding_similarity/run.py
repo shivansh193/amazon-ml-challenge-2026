@@ -50,11 +50,23 @@ submission on it:
     python approaches/03_embedding_similarity/run.py --local-validate
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+# pip faiss and torch each bundle their own libomp on macOS; the second one to
+# initialize aborts the process ("OMP: Error #15"). Allowing the duplicate is
+# the standard workaround -- test_numpy_fallback_matches_faiss_result guards
+# against it silently changing results.
+if sys.platform == "darwin":
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+try:
+    import faiss as _faiss
+except ImportError:
+    _faiss = None
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -146,11 +158,7 @@ def embed_records(df: pd.DataFrame, embed_fn, batch_size: int = DEFAULT_BATCH_SI
 
 
 def _try_import_faiss():
-    try:
-        import faiss
-        return faiss
-    except ImportError:
-        return None
+    return _faiss
 
 
 DEFAULT_NLIST = 4096
