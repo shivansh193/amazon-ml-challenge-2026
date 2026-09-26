@@ -275,19 +275,23 @@ def _train_model_on(
     # surfaces. build_pairs_labeled() still adds ground-truth positives even
     # when blocking misses them, so training signal isn't limited by that
     # ceiling, but *inference* candidates (predict_matches) are.
+    print(f"[04] blocking {len(s1)} source1 entities against {len(s2) + len(s3)} other records...", flush=True)
     candidates = block(
         s1, s2, s3, max_candidates=max_candidates,
         max_token_df=max_token_df, max_token_df_ratio=max_token_df_ratio,
         use_phonetic=use_phonetic,
     )
+    print(f"[04] blocking done, {len(candidates)} candidate lists", flush=True)
     candidates = load_and_merge_candidates(candidates, extra_candidates, max_candidates)
 
     pairs, labels = build_pairs_labeled(
         candidates, truth, s1_records, other_records,
         max_negatives_per_entity=max_negatives_per_entity, seed=seed,
     )
+    print(f"[04] built {len(pairs)} training pairs ({sum(labels)} positive)", flush=True)
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    print(f"[04] tokenizer loaded: {model_name}", flush=True)
 
     if len(set(labels)) < 2:
         constant_label = labels[0] if labels else 0
@@ -296,9 +300,11 @@ def _train_model_on(
     model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=2)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
+    print(f"[04] model loaded on device: {device}", flush=True)
 
     dataset = PairDataset(pairs, labels, tokenizer)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    print(f"[04] starting training: {len(loader)} batches/epoch, {epochs} epochs", flush=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model.train()
@@ -415,8 +421,10 @@ def local_validate(
     entities, and for each threshold in the sweep print the macro F_0.5 plus
     the blocking recall ceiling (inherited from shared.blocking, not fixed
     by this approach -- see the module docstring)."""
+    print(f"[04] loading dataset from {dataset_root} ...", flush=True)
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+    print(f"[04] loaded: s1={len(s1)} s2={len(s2)} s3={len(s3)} gt={len(gt)}", flush=True)
 
     train_ids, val_ids = train_val_split(gt, val_fraction=val_fraction, seed=seed)
     train_ids, val_ids = set(train_ids), set(val_ids)
@@ -428,6 +436,7 @@ def local_validate(
     truth_all = ground_truth_to_dict(gt)
     truth_val = {k: v for k, v in truth_all.items() if k in val_ids}
 
+    print(f"[04] training on {len(s1_train)} source1 entities...", flush=True)
     model, tokenizer = _train_model_on(
         s1_train, s2, s3, gt_train, model_name, max_negatives_per_entity,
         max_candidates, max_token_df, max_token_df_ratio, epochs, batch_size, lr, seed,

@@ -116,15 +116,11 @@ def main():
 
     sys.path.insert(0, str(REPO))
 
-    # Run SEQUENTIALLY, not via scripts/run_all_approaches.py's parallel
-    # launch: each approach independently loads the full ~1.3GB of training
-    # DataFrames via its own load_split() call. Running both at once nearly
-    # doubles peak memory before either gets to the real work -- measured:
-    # this OOM-killed (exit -9) both processes on the previous attempt,
-    # within seconds of model-weight loading, well before any embedding or
-    # training actually started.
+    # Approach 3 already completed successfully (exit 0) on a prior run --
+    # real results: recall ceiling 396113/441365 (89.75%), best F_0.5=0.5879
+    # at threshold=0.85. Only approach 4 needs (re)running now.
     exit_codes = {}
-    for name in ["03_embedding_similarity", "04_finetuned_pair_classifier"]:
+    for name in ["04_finetuned_pair_classifier"]:
         print(f"\n===== running {name} =====")
         print_memory(f"before {name}")
         out_dir = REPO / "output" / name
@@ -145,7 +141,7 @@ def main():
     if failed:
         print(f"\n{len(failed)} approach(es) failed: {failed}")
         sys.exit(1)
-    print("\nBoth approaches completed.")
+    print("\nDone.")
 
 
 if __name__ == "__main__":

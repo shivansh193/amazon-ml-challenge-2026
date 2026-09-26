@@ -107,7 +107,9 @@ rather than leaving it to the last hours.
 | Approach | Local F_0.5 (val split) | Public leaderboard | Notes |
 |---|---|---|---|
 | 00 baseline exact match | | | sanity check only |
-| 01 rule-based fuzzy | | | |
-| 02 ML classifier | | | |
-| 03 embedding similarity | | | |
-| 04 fine-tuned cross-encoder | | | |
+| 01 rule-based fuzzy | | | Real-data blocking recall ceiling ~29-90% depending on which blocking fix is checked out (see commit history) |
+| 02 ML classifier | | | Running on Kaggle as of this writing (submit + validation runs in progress) |
+| 03 embedding similarity | **0.5879** @ threshold=0.85 | not yet submitted | Ran full-scale on Kaggle T4 (`sentence-transformers/all-MiniLM-L6-v2`, HNSW index, `--local-validate`). **Recall ceiling: 396,113/441,365 = 89.75%** — by far the best of any approach, confirms embedding retrieval is the real recall escape hatch for the ~29% token-blocking ceiling. Avg candidates/entity: 20.0 (hit the cap). Full threshold sweep: 0.60→0.157, 0.65→0.177, 0.70→0.247, 0.75→0.373, 0.80→0.506, 0.85→**0.588**, 0.90→0.582. Note: 0.5879 is from a raw cosine-similarity cutoff, not a learned classifier — since recall ceiling is ~90%, there's real headroom left for a smarter precision layer (approach 4 rescoring these candidates, or an ensemble) rather than further threshold tuning alone. |
+| 04 fine-tuned cross-encoder | pending | | In progress — inherits shared.blocking's recall ceiling (not fixed by this approach). Worth trying it rescoring approach 3's high-recall candidates instead of/in addition to blocking's, once its own numbers are in. |
+
+**Suggested next step given the above**: approach 3's retrieval + approach 4's classifier is a natural retrieve-then-rerank combo — approach 3 solves recall, a trained scorer solves precision. Worth trying once approach 4 has real numbers, likely a better lever than more threshold tuning on any single approach.
