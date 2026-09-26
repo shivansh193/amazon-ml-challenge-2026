@@ -219,6 +219,58 @@ def test_real_model_end_to_end_round_trip():
     assert matches.get("S1-1") == ["S2-1"], matches
 
 
+def test_streaming_embed_and_index_matches_non_chunked_path():
+    """embed_and_index_streaming() (chunked, used for the real ~10.3M-record
+    pool to avoid accumulating one giant embeddings array -- see its
+    docstring for the OOM this fixed on a real GPU run) must return the same
+    nearest neighbor as the non-chunked embed_records()+build_index() path,
+    for flat, hnsw, and ivf index kinds alike.
+    """
+    n = 300
+    dim = n + 1
+
+    def one_hot_embed(texts):
+        out = np.zeros((len(texts), dim), dtype=np.float32)
+        for i, t in enumerate(texts):
+            num = int("".join(c for c in t.split()[1] if c.isdigit()))
+            out[i, num] = 1.0
+            out[i, -1] = 0.001
+        return out
+
+    rows = [
+        {"entity_id": f"S2-{i}", "business_name": f"business {i} group",
+         "business_address": f"addr {i}", "country": "US"}
+        for i in range(n)
+    ]
+    df = pd.DataFrame(rows)
+    query_row = pd.DataFrame([{
+        "entity_id": "Q-1", "business_name": "business 42 group",
+        "business_address": "addr 42", "country": "US",
+    }])
+    q_ids, q_emb = run.embed_records(query_row, one_hot_embed)
+
+    ids_stream, index = run.embed_and_index_streaming(
+        df, one_hot_embed, use_faiss=True, index_kind="flat", chunk_rows=77,
+    )
+    assert set(ids_stream) == set(df["entity_id"]), "entity id set mismatch after chunking"
+
+    cand = run.candidates_from_prebuilt_index(q_ids, q_emb, ids_stream, index, top_k=5)
+    assert cand["Q-1"][0][0] == "S2-42", cand
+
+    other_ids2, other_emb2 = run.embed_records(df, one_hot_embed)
+    index2 = run.build_index(other_emb2, use_faiss=True, index_kind="flat")
+    cand2 = run.candidates_from_prebuilt_index(q_ids, q_emb, other_ids2, index2, top_k=5)
+    assert cand["Q-1"][0][0] == cand2["Q-1"][0][0], (cand, cand2)
+
+    for kind in ["hnsw", "ivf"]:
+        ids_k, index_k = run.embed_and_index_streaming(
+            df, one_hot_embed, use_faiss=True, index_kind=kind, chunk_rows=120, nlist=16,
+        )
+        assert set(ids_k) == set(df["entity_id"]), (kind, "entity id set mismatch")
+        cand_k = run.candidates_from_prebuilt_index(q_ids, q_emb, ids_k, index_k, top_k=5)
+        assert cand_k["Q-1"][0][0] == "S2-42", (kind, cand_k)
+
+
 if __name__ == "__main__":
     test_true_match_is_top_candidate_and_kept_above_threshold()
     test_unrelated_business_is_not_a_false_positive()
@@ -227,4 +279,5 @@ if __name__ == "__main__":
     test_empty_source1_or_other_pool_produces_empty_candidates()
     test_numpy_fallback_matches_faiss_result()
     test_real_model_end_to_end_round_trip()
+    test_streaming_embed_and_index_matches_non_chunked_path()
     print("all approach-3 checks passed")

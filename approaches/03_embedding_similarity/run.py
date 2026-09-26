@@ -230,6 +230,108 @@ def build_index(
     return ("faiss-hnsw", index)
 
 
+DEFAULT_INDEX_CHUNK_ROWS = 200_000
+
+
+def embed_and_index_streaming(
+    df: pd.DataFrame,
+    embed_fn,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    use_faiss: bool = True,
+    index_kind: str = "auto",
+    nlist: int = DEFAULT_NLIST,
+    hnsw_m: int = DEFAULT_HNSW_M,
+    hnsw_ef: int = DEFAULT_HNSW_EF,
+    train_sample: int = 200_000,
+    chunk_rows: int = DEFAULT_INDEX_CHUNK_ROWS,
+):
+    """Embed df's rows and build the index incrementally, chunk_rows at a time,
+    instead of embedding the entire pool into one array first.
+
+    A single embed_records() call over the full ~10.3M-record "other" pool
+    accumulates every resulting embedding before returning -- ~19GB for just
+    the final float32 array (10.3M x 384 x 4 bytes), likely more transiently
+    during accumulation. Measured: this OOM-killed (exit -9) a real GPU run
+    even with CUDA confirmed working, so it isn't a device problem -- it's
+    that nothing was ever chunked on the memory axis, only on the compute
+    axis (sentence-transformers batches internally by `batch_size`, but still
+    returns one array for the whole input list). Here, each chunk is embedded
+    and added to the index immediately, then discarded -- peak memory is one
+    chunk's embeddings (chunk_rows x dim x 4 bytes, a few hundred MB) plus
+    whatever the index itself must eventually hold, not both a standalone
+    full-pool array AND the index's copy simultaneously.
+
+    IVF needs a coherent sample before any add() calls; the first chunk (up
+    to train_sample rows) is used for that. HNSW/flat need no training pass
+    and stream cleanly. The no-faiss numpy fallback can't add incrementally
+    (a plain matrix has no "index" to grow), so it still accumulates -- that
+    path is for small/test-scale pools where this isn't a real concern.
+
+    Returns (entity_ids: list[str], index) -- the (kind, backing_object) pair
+    search_index() expects. Raw embeddings are not returned/retained.
+    """
+    n_total = len(df)
+    if n_total == 0:
+        return [], ("empty", None)
+
+    faiss = _try_import_faiss() if use_faiss else None
+    if faiss is None:
+        # No incremental "index" to stream into -- fall back to the
+        # accumulate-then-build path (fine at small/test scale).
+        entity_ids, embeddings = embed_records(df, embed_fn, batch_size=batch_size)
+        return entity_ids, build_index(
+            embeddings, use_faiss=use_faiss, index_kind=index_kind, nlist=nlist,
+            hnsw_m=hnsw_m, hnsw_ef=hnsw_ef, train_sample=train_sample,
+        )
+
+    kind = index_kind
+    if kind == "auto":
+        if n_total <= 100_000:
+            kind = "flat"
+        elif n_total <= 2_000_000:
+            kind = "ivf"
+        else:
+            kind = "hnsw"
+
+    entity_ids: list[str] = []
+    index = None
+    dim = None
+
+    def embed_chunk(chunk_df):
+        texts = build_texts_for_df(chunk_df)
+        emb = np.asarray(embed_fn(texts), dtype=np.float32)
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return emb / norms
+
+    for start in range(0, n_total, chunk_rows):
+        chunk_df = df.iloc[start:start + chunk_rows]
+        emb = embed_chunk(chunk_df)
+
+        if index is None:
+            dim = emb.shape[1]
+            if kind == "flat":
+                index = faiss.IndexFlatIP(dim)
+            elif kind == "ivf":
+                quantizer = faiss.IndexFlatIP(dim)
+                index = faiss.IndexIVFFlat(quantizer, dim, nlist, faiss.METRIC_INNER_PRODUCT)
+                train_emb = emb if emb.shape[0] >= min(train_sample, 1) else emb
+                index.train(train_emb[:train_sample])
+                index.nprobe = max(nlist // 64, 8)
+            else:  # hnsw
+                index = faiss.IndexHNSWFlat(dim, hnsw_m, faiss.METRIC_INNER_PRODUCT)
+                index.hnsw.efConstruction = 200
+
+        index.add(emb)
+        entity_ids.extend(chunk_df["entity_id"].tolist())
+        print(f"[index] {len(entity_ids)}/{n_total} other-pool records embedded+indexed", flush=True)
+
+    if kind == "hnsw":
+        index.hnsw.ef = hnsw_ef
+
+    return entity_ids, (f"faiss-{kind}", index)
+
+
 def _numpy_topk_search(
     query_embeddings: np.ndarray, embeddings: np.ndarray, top_k: int,
     max_bytes: int = DEFAULT_MAX_BYTES,
@@ -302,6 +404,23 @@ def nearest_neighbor_candidates(
         other_emb, use_faiss=use_faiss, index_kind=index_kind, nlist=nlist,
         hnsw_m=hnsw_m, hnsw_ef=hnsw_ef,
     )
+    return candidates_from_prebuilt_index(s1_ids, s1_emb, other_ids, index, top_k, max_bytes=max_bytes)
+
+
+def candidates_from_prebuilt_index(
+    s1_ids: list[str], s1_emb: np.ndarray, other_ids: list[str], index, top_k: int,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> dict[str, list[tuple[str, float]]]:
+    """Same result shape as nearest_neighbor_candidates(), but takes an
+    already-built (kind, backing_object) index (e.g. from
+    embed_and_index_streaming()) instead of building one from a raw
+    embeddings matrix -- used when the "other" side was embedded+indexed in
+    memory-bounded chunks rather than all at once.
+    """
+    candidates: dict[str, list[tuple[str, float]]] = {eid: [] for eid in s1_ids}
+    if not s1_ids or not other_ids:
+        return candidates
+
     scores, indices = search_index(index, s1_emb, top_k, max_bytes=max_bytes)
 
     n_other = len(other_ids)
@@ -362,12 +481,18 @@ def local_validate(
 
     s1_ids, s1_emb = embed_records(s1_val, embed_fn, batch_size=batch_size)
     other_df = pd.concat([s2, s3], ignore_index=True)
-    other_ids, other_emb = embed_records(other_df, embed_fn, batch_size=batch_size)
-
-    candidates_with_scores = nearest_neighbor_candidates(
-        s1_ids, s1_emb, other_ids, other_emb, top_k,
+    # Chunked embed+index (not embed_records + build_index): a single
+    # embed_records() call over the full ~10.3M-record pool accumulates
+    # every embedding before returning, which OOM-killed a real run even
+    # with GPU confirmed working. See embed_and_index_streaming()'s docstring.
+    other_ids, index = embed_and_index_streaming(
+        other_df, embed_fn, batch_size=batch_size,
         use_faiss=use_faiss, index_kind=index_kind, nlist=nlist,
-        hnsw_m=hnsw_m, hnsw_ef=hnsw_ef, max_bytes=max_bytes,
+        hnsw_m=hnsw_m, hnsw_ef=hnsw_ef,
+    )
+
+    candidates_with_scores = candidates_from_prebuilt_index(
+        s1_ids, s1_emb, other_ids, index, top_k, max_bytes=max_bytes,
     )
 
     candidate_sizes = [len(v) for v in candidates_with_scores.values()]
@@ -438,12 +563,14 @@ def main():
     embed_fn = make_sentence_transformer_embed_fn(args.model_name, batch_size=args.batch_size)
     s1_ids, s1_emb = embed_records(s1, embed_fn, batch_size=args.batch_size)
     other_df = pd.concat([s2, s3], ignore_index=True)
-    other_ids, other_emb = embed_records(other_df, embed_fn, batch_size=args.batch_size)
-
-    candidates_with_scores = nearest_neighbor_candidates(
-        s1_ids, s1_emb, other_ids, other_emb, args.top_k,
+    other_ids, index = embed_and_index_streaming(
+        other_df, embed_fn, batch_size=args.batch_size,
         use_faiss=use_faiss, index_kind=args.index_kind, nlist=args.nlist,
-        hnsw_m=args.hnsw_m, hnsw_ef=args.hnsw_ef, max_bytes=args.max_bytes,
+        hnsw_m=args.hnsw_m, hnsw_ef=args.hnsw_ef,
+    )
+
+    candidates_with_scores = candidates_from_prebuilt_index(
+        s1_ids, s1_emb, other_ids, index, args.top_k, max_bytes=args.max_bytes,
     )
     matches = apply_threshold(candidates_with_scores, args.threshold)
     candidates = {k: [c for c, _ in v] for k, v in candidates_with_scores.items()}
