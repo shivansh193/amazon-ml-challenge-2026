@@ -1,0 +1,6 @@
+-r ../../requirements-common.txt
+torch>=2.1
+transformers>=4.40
+faiss-cpu>=1.8
+rapidfuzz>=3.6
+anyascii>=0.3
