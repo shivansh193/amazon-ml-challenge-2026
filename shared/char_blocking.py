@@ -75,7 +75,24 @@ def _reverse_additions(P, Q, p_ids, k, cap):
     return {j: [pid for _, pid in sorted(v, reverse=True)[:cap]] for j, v in by_query.items()}
 
 
-def _char_topk(q_texts, p_texts, p_ids, k, max_df, ngram_range=(3, 3), reverse_k=0, reverse_cap=10):
+def _prune_rows(M, keep: int):
+    """Keep each row's `keep` highest-weight entries (its rarest n-grams).
+    Retrieval cost is dominated by common n-grams with very long postings,
+    which barely move the ranking; dropping them from the QUERY side only
+    makes a higher max_df affordable at test scale."""
+    if keep <= 0:
+        return M
+    M = M.tocsr(copy=True)
+    for i in range(M.shape[0]):
+        s, e = M.indptr[i], M.indptr[i + 1]
+        if e - s > keep:
+            row = M.data[s:e]
+            row[np.argsort(row)[: e - s - keep]] = 0
+    M.eliminate_zeros()
+    return M
+
+
+def _char_topk(q_texts, p_texts, p_ids, k, max_df, ngram_range=(3, 3), reverse_k=0, reverse_cap=10, query_keep=0):
     """Fit char n-gram TF-IDF on the pool, return each query's top-k pool ids
     (plus reverse additions when reverse_k > 0)."""
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -92,9 +109,9 @@ def _char_topk(q_texts, p_texts, p_ids, k, max_df, ngram_range=(3, 3), reverse_k
     except ValueError:  # empty pool, or every text empty: nothing to retrieve
         return [[] for _ in range(len(q_texts))]
     Q = vec.transform(q_texts)
-    found = [list(p_ids[cols]) for cols in topn(Q, P.T.tocsr(), k)]
+    found = [list(p_ids[cols]) for cols in topn(_prune_rows(Q, query_keep), P.T.tocsr(), k)]
     if reverse_k > 0:
-        for j, extra in _reverse_additions(P, Q, p_ids, reverse_k, reverse_cap).items():
+        for j, extra in _reverse_additions(_prune_rows(P, query_keep), Q, p_ids, reverse_k, reverse_cap).items():
             found[j] = list(dict.fromkeys(found[j] + extra))
     return found
 
@@ -109,6 +126,7 @@ def char_block_candidates(
     extra_k: int = 3,
     ngram_range: tuple[int, int] = (3, 3),
     reverse_k: int = 0,
+    query_keep: int = 0,
     **_token_blocking_kwargs,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] like block_candidates.
@@ -136,7 +154,8 @@ def char_block_candidates(
         if q.empty or p.empty:
             continue
         found = _char_topk(record_text(q, fields), record_text(p, fields),
-                           p["entity_id"].to_numpy(), max_candidates, max_df, ngram_range, reverse_k)
+                           p["entity_id"].to_numpy(), max_candidates, max_df, ngram_range, reverse_k,
+                           query_keep=query_keep)
         if extra_k > 0:
             for sub, field in ((p[p["_no_address"]], "name"), (p[p["_indic_name"]], "address")):
                 if sub.empty:
