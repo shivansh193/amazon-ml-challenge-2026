@@ -32,6 +32,7 @@ import os
 import resource
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if sys.platform == "darwin":  # pip faiss + torch both bundle libomp on macOS
@@ -194,26 +195,48 @@ def finetune(enc, tok, a_texts, b_texts, epochs=1, batch_size=128, lr=3e-5, scal
     enc.eval()
 
 
-def encode_to_memmap(enc, tok, texts, path, batch_size=512):
-    """Encode to an fp16 .npy memmap on disk, length-sorted batches (less padding)."""
+def encode_to_memmap(enc, tok, texts, path, batch_size=1024, prefetch=3):
+    """Encode to an fp16 .npy memmap on disk. Length-sorted batches (less
+    padding); the next few batches are tokenized on a background thread while
+    the GPU runs (the Rust tokenizer releases the GIL), which was the
+    bottleneck at ~2k texts/s."""
     device = next(enc.parameters()).device
     use_amp = device.type == "cuda"
     model = torch.nn.DataParallel(enc) if device.type == "cuda" and torch.cuda.device_count() > 1 else enc
     dim = enc.proj.out_features
     out = np.lib.format.open_memmap(str(path), mode="w+", dtype=np.float16, shape=(len(texts), dim))
     order = np.argsort([len(t) for t in texts], kind="stable")
-    report = max(len(texts) // 10, 1)
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-        for start in range(0, len(texts), batch_size):
-            idx = np.sort(order[start:start + batch_size])
-            out[idx] = model(*_tok(tok, [texts[i] for i in idx], device)).cpu().numpy().astype(np.float16)
-            if start // report != (start + batch_size) // report:
-                _log(f"encoded {min(start + batch_size, len(texts))}/{len(texts)} -> {Path(path).name}")
+    batches = [np.sort(order[s:s + batch_size]) for s in range(0, len(texts), batch_size)]
+
+    def tokenize(idx):
+        return tok([texts[i] for i in idx], padding=True, truncation=True, max_length=MAX_LEN, return_tensors="pt")
+
+    report = max(len(batches) // 10, 1)
+    with ThreadPoolExecutor(2) as pool, torch.inference_mode(), \
+            torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+        pending = [pool.submit(tokenize, b) for b in batches[:prefetch]]
+        for j, idx in enumerate(batches):
+            t = pending.pop(0).result()
+            if j + prefetch < len(batches):
+                pending.append(pool.submit(tokenize, batches[j + prefetch]))
+            emb = model(t["input_ids"].to(device, non_blocking=True), t["attention_mask"].to(device, non_blocking=True))
+            out[idx] = emb.cpu().numpy().astype(np.float16)
+            if (j + 1) % report == 0:
+                _log(f"encoded {min((j + 1) * batch_size, len(texts))}/{len(texts)} -> {Path(path).name}")
     out.flush()
     return out
 
 
 # -------------------------------------------------------------- retrieval
+
+_GPU_RES = []
+
+
+def _gpu_resources(faiss):
+    if not _GPU_RES:
+        _GPU_RES.append(faiss.StandardGpuResources())
+    return _GPU_RES[0]
+
 
 def ivf_search(base, queries, k, nprobe=32, flat_below=50_000, chunk=500_000):
     """Top-k inner product. IVF + fp16 scalar quantizer once the base is big enough to need it."""
@@ -225,15 +248,24 @@ def ivf_search(base, queries, k, nprobe=32, flat_below=50_000, chunk=500_000):
     n = len(base)
     if n == 0 or len(queries) == 0:
         return np.zeros((len(queries), k), np.float32), np.full((len(queries), k), -1, np.int64)
+    use_gpu = hasattr(faiss, "StandardGpuResources") and faiss.get_num_gpus() > 0
     if n < flat_below:
         index = faiss.IndexFlatIP(d)
     else:
         nlist = int(min(65536, max(1, 4 * np.sqrt(n))))
         index = faiss.IndexIVFScalarQuantizer(faiss.IndexFlatIP(d), d, nlist,
                                               faiss.ScalarQuantizer.QT_fp16, faiss.METRIC_INNER_PRODUCT)
+    if use_gpu:  # CPU IVF took ~30 min per country on Kaggle's 4 cores
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()  # hand the encoder's cached activations back before faiss allocates
+        index = faiss.index_cpu_to_gpu(_gpu_resources(faiss), 0, index)
+    if n >= flat_below:
         sample = np.random.default_rng(0).choice(n, min(n, max(64 * nlist, 200_000)), replace=False)
         index.train(np.asarray(base[np.sort(sample)], dtype=np.float32))
-        index.nprobe = nprobe
+        if use_gpu:  # a plain attribute set is silently ignored on GPU indexes
+            faiss.GpuParameterSpace().set_index_parameter(index, "nprobe", nprobe)
+        else:
+            index.nprobe = nprobe
     for s in range(0, n, chunk):
         index.add(np.asarray(base[s:s + chunk], dtype=np.float32))
     dists, ids = [], []
