@@ -41,6 +41,10 @@ def main():
     ap.add_argument("--weight-b", type=float, default=0.5)
     ap.add_argument("--country-thresholds", nargs="+", default=[],
                     help="country=threshold overrides (lower-cased country label), e.g. france=0.7")
+    ap.add_argument("--rule-pairs", default=None,
+                    help="scripts/deterministic_rules.py output: records the model left unassigned go to the rule's entity")
+    ap.add_argument("--rule-override", action="store_true",
+                    help="rule pairs also replace the model's assignment of the same record")
     args = ap.parse_args()
 
     def load(paths):
@@ -71,8 +75,23 @@ def main():
     overrides = {k.lower(): float(v) for k, v in (x.split("=") for x in args.country_thresholds)}
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    rules = {}
+    if args.rule_pairs:
+        rp = pd.read_csv(args.rule_pairs, sep="	", dtype=str, keep_default_na=False)
+        rules = dict(zip(rp["record_id"], rp["source1_entity_id"]))
     for i, t in enumerate(args.thresholds):
         matches = {s: [c for c, p in pairs if p >= overrides.get(country.get(s), t)] for s, pairs in scored.items()}
+        if rules:
+            taken = {c for v in matches.values() for c in v}
+            if args.rule_override:
+                matches = {s: [c for c in v if c not in rules] for s, v in matches.items()}
+                taken -= rules.keys()
+            added = 0
+            for r, s in rules.items():
+                if r not in taken:
+                    matches.setdefault(s, []).append(r)
+                    added += 1
+            print(f"threshold={t}: rules added {added} records")
         name = "matching_results.tsv" if i == 0 else f"matching_results_{t}.tsv"
         write_matching_results(out / name, matches, all_ids)
         print(f"threshold={t}: {sum(1 for v in matches.values() if v)}/{len(all_ids)} entities matched -> {name}")
@@ -80,6 +99,9 @@ def main():
     candidates: dict[str, list[str]] = {}
     for path in args.candidates:
         candidates.update({s: ids for s, ids in read_id_map(path).items() if ids})
+    for r, s in rules.items():
+        if r not in candidates.setdefault(s, []):
+            candidates[s].append(r)
     write_candidate_pairs(out / "candidate_pairs.tsv", candidates, all_ids)
     print(f"candidate_pairs.tsv: {len(candidates)} entities with candidates, {len(all_ids)} rows")
 

@@ -56,16 +56,20 @@ from shared.blocking import (  # noqa: E402
     block_candidates,
     load_and_merge_candidates,
 )
+from shared import name_dictionary  # noqa: E402
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
-from shared.text_utils import legal_form, normalize_address, normalize_name, tokenize  # noqa: E402
+from shared.text_utils import legal_form, normalize_address, normalize_name, tokenize, translate_name  # noqa: E402
 
 # TF-IDF IDF stats from a random sample; fitting char n-grams on all ~12M
 # records needs far more RAM than a 16GB machine has, for no real gain.
 TFIDF_FIT_SAMPLE = 200_000
 
 _T0 = time.time()
+
+
+USE_NAME_DICTIONARY = False  # set by --name-dictionary
 
 
 def _log(msg: str) -> None:
@@ -175,7 +179,7 @@ def _normalize_record(row) -> dict:
         "name": norm_name,
         "address": norm_addr,
         "country": country,
-        "raw_name": row.business_name,
+        "raw_name": translate_name(row.business_name),
     }
 
 
@@ -464,6 +468,8 @@ def train_classifier(
     fit an XGBClassifier. Returns (clf, featurizer)."""
     data = load_split(dataset_root, "train")
     s1, s2, s3, gt = data["source1"], data["source2"], data["source3"], data["ground_truth"]
+    if USE_NAME_DICTIONARY:
+        _log(f"name dictionary: {name_dictionary.install([s1, s2, s3], gt)} native-script tokens")
     return _train_classifier_on(
         s1, s2, s3, gt, max_negatives_per_entity, seed, max_candidates, max_token_df,
         max_token_df_ratio, use_phonetic, extra_candidates, max_train_entities=max_train_entities,
@@ -609,6 +615,9 @@ def local_validate(
 
     train_ids, val_ids = train_val_split(gt, val_fraction=val_fraction, seed=seed)
     train_ids, val_ids = set(train_ids), set(val_ids)
+    if USE_NAME_DICTIONARY:  # learned from the train portion only
+        n = name_dictionary.install([s1, s2, s3], gt[gt["source1_entity_id"].isin(train_ids)])
+        _log(f"name dictionary: {n} native-script tokens")
 
     gt_train = gt[gt["source1_entity_id"].isin(train_ids)]
     if len(gt_train) > max_train_entities:
@@ -714,7 +723,12 @@ def main():
         help="candidate retrieval: word-token blocking, or char-trigram TF-IDF "
         "(shared/char_blocking.py, robust to the typo noise that token blocking misses)",
     )
+    ap.add_argument("--name-dictionary", action="store_true",
+                    help="translate native-script names with a dictionary learned from the training ground truth "
+                    "(shared/name_dictionary.py)")
     args = ap.parse_args()
+    global USE_NAME_DICTIONARY
+    USE_NAME_DICTIONARY = args.name_dictionary
     if args.retrieval == "char":
         from shared.char_blocking import char_block_candidates
         block = char_block_candidates

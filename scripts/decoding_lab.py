@@ -56,6 +56,10 @@ def score_validation(args) -> dict:
 
     train_ids, val_ids = train_val_split(gt, val_fraction=0.2, seed=args.seed)
     gt_train = gt[gt["source1_entity_id"].isin(set(train_ids))]
+    if args.name_dictionary:  # learned from the train portion only
+        from shared import name_dictionary
+        _log(f"name dictionary: {name_dictionary.install([s1, s2, s3], gt_train)} native-script tokens")
+        a2.USE_NAME_DICTIONARY = True
     if len(gt_train) > args.max_train_entities:
         gt_train = gt_train.sample(n=args.max_train_entities, random_state=args.seed)
     s1_train = s1[s1["entity_id"].isin(set(gt_train["source1_entity_id"]))]
@@ -148,6 +152,7 @@ def main():
     ap.add_argument("--val-sample", type=int, default=60_000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--retrieval", choices=["token", "char"], default="token")
+    ap.add_argument("--name-dictionary", action="store_true")
     ap.add_argument("--r0-threshold", type=float, default=0.85)
     ap.add_argument("--thresholds", type=float, nargs="+", default=[0.7, 0.8, 0.85, 0.9, 0.95])
     ap.add_argument("--margins", type=float, nargs="+", default=[0.0, 0.02, 0.05, 0.1, 0.2, 0.3])

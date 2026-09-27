@@ -311,6 +311,24 @@ def _transliterate(text: str) -> str:
         return text
 
 
+_NAME_DICTIONARY: dict[str, str] = {}
+_NAME_TOKEN_RE = re.compile(r"[^\s,.()\[\]&-]+")
+
+
+def set_name_dictionary(dictionary: dict[str, str]) -> None:
+    """Install a learned native-script -> English token map (see
+    shared/name_dictionary.py); normalize_name(_series) and translate_name
+    apply it before transliteration."""
+    global _NAME_DICTIONARY
+    _NAME_DICTIONARY = dict(dictionary)
+
+
+def translate_name(name: str) -> str:
+    if not _NAME_DICTIONARY or not name or not _NON_ASCII_RE.search(name):
+        return name
+    return _NAME_TOKEN_RE.sub(lambda m: _NAME_DICTIONARY.get(m.group(0).lower(), m.group(0)), name)
+
+
 def _clean(text: str) -> str:
     t = text.lower().strip()
     t = _DEGREE_RE.sub(" ", _NUMERO_RE.sub("", t))
@@ -325,7 +343,7 @@ def _clean(text: str) -> str:
 
 
 def normalize_name(name: str) -> str:
-    n = strip_domain_style(name)
+    n = strip_domain_style(translate_name(name))
     n = _dba_suffix(n)
     n = _clean(n)
     for suffix in LEGAL_SUFFIXES:
@@ -390,6 +408,11 @@ def normalize_name_series(names):
     """
     import re as _re
 
+    if _NAME_DICTIONARY:
+        non_ascii = names.str.contains(_NON_ASCII_RE, regex=True, na=False)
+        if non_ascii.any():
+            uniq = names[non_ascii].unique()
+            names = names.where(~non_ascii, names.map({v: translate_name(v) for v in uniq}))
     s = _strip_domain_style_series(names)
     s = _dba_suffix_series(s)
     s = s.str.lower().str.strip()
