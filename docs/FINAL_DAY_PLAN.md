@@ -88,6 +88,15 @@ max_df 0.01 kept only ~6-11 trigrams per record. **`DEFAULT_MAX_DF` is now
 v2. Approach 4 reached ~96% of its oracle (0.9095 of 0.9488), so a 0.981
 ceiling projects to ~0.94 before better training.
 
+`retrieval-lab` (06:42, all at max_df 0.01, top-20 base 0.858 / 0.937):
+3-4-grams 0.908 / 0.962 (no extra candidates); reverse top-1 (each record
+also picks its best S1) 0.900 / 0.957; weighted name/address 0.892 / 0.952;
+every pass unioned 0.961 / 0.985 but ~135 candidates. Now options
+`ngram_range` / `reverse_k` in `char_block_candidates`; measured at max_df
+0.03 with all S1 competing by `blocking-ngram34` and `blocking-ngram34-rev1`
+(compare to current 0.9399 / 0.9772). If they win, rerun approach 4's test
+scoring with the approach-4-en model (`--load-model`) on the new candidates.
+
 Tried for France-style generalization: a language-agnostic abbreviation
 match feature (prefix/subsequence) gave +0.002 within-country, +0.002 on an
 unseen country. Small; not a priority.
