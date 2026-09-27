@@ -36,25 +36,43 @@ def main():
     ap.add_argument("--thresholds", type=float, nargs="+", required=True,
                     help="first -> matching_results.tsv, others -> matching_results_<t>.tsv")
     ap.add_argument("--no-exclusive", action="store_true")
+    ap.add_argument("--scores-b", nargs="+", default=None,
+                    help="a second model's shard scores on the same pairs, averaged in with --weight-b")
+    ap.add_argument("--weight-b", type=float, default=0.5)
+    ap.add_argument("--country-thresholds", nargs="+", default=[],
+                    help="country=threshold overrides (lower-cased country label), e.g. france=0.7")
     args = ap.parse_args()
 
-    scored: dict[str, list[tuple[str, float]]] = {}
-    for path in args.scores:
-        with open(path, "rb") as f:
-            part = pickle.load(f)
-        overlap = scored.keys() & part.keys()
-        if overlap:
-            sys.exit(f"{path}: {len(overlap)} Source-1 ids already seen in another shard")
-        scored.update(part)
+    def load(paths):
+        out: dict[str, list[tuple[str, float]]] = {}
+        for path in paths:
+            with open(path, "rb") as f:
+                part = pickle.load(f)
+            overlap = out.keys() & part.keys()
+            if overlap:
+                sys.exit(f"{path}: {len(overlap)} Source-1 ids already seen in another shard")
+            out.update(part)
+        return out
+
+    scored = load(args.scores)
+    if args.scores_b:
+        # average where both models scored the pair; keep model A's score where only it did
+        b = {s: dict(v) for s, v in load(args.scores_b).items()}
+        w = args.weight_b
+        scored = {s: [(c, (1 - w) * p + w * b[s][c]) if c in b.get(s, {}) else (c, p) for c, p in v]
+                  for s, v in scored.items()}
     if not args.no_exclusive:
         scored = exclusive_assignment(scored)
 
-    all_ids = list(pd.read_csv(Path(args.test_dir) / "test_source1.tsv", sep="\t", dtype=str,
-                               keep_default_na=False, usecols=["entity_id"])["entity_id"])
+    s1 = pd.read_csv(Path(args.test_dir) / "test_source1.tsv", sep="\t", dtype=str,
+                     keep_default_na=False, usecols=["entity_id", "country"])
+    all_ids = list(s1["entity_id"])
+    country = dict(zip(s1["entity_id"], s1["country"].str.strip().str.lower()))
+    overrides = {k.lower(): float(v) for k, v in (x.split("=") for x in args.country_thresholds)}
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     for i, t in enumerate(args.thresholds):
-        matches = {s: [c for c, p in pairs if p >= t] for s, pairs in scored.items()}
+        matches = {s: [c for c, p in pairs if p >= overrides.get(country.get(s), t)] for s, pairs in scored.items()}
         name = "matching_results.tsv" if i == 0 else f"matching_results_{t}.tsv"
         write_matching_results(out / name, matches, all_ids)
         print(f"threshold={t}: {sum(1 for v in matches.values() if v)}/{len(all_ids)} entities matched -> {name}")

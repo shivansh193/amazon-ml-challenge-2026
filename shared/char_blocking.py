@@ -144,7 +144,7 @@ def char_block_candidates(
     ngram_range: tuple[int, int] = (3, 3),
     reverse_k: int = 0,
     query_keep: int = 0,
-    skeleton_pass: bool = False,
+    skeleton_pass: bool = True,
     **_token_blocking_kwargs,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] like block_candidates.

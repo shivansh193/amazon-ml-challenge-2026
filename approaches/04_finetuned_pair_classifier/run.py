@@ -616,6 +616,8 @@ def main():
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
     ap.add_argument("--dump-scores", default=None, help="pickle the raw per-pair test scores here")
+    ap.add_argument("--candidates-file", nargs="+", default=None,
+                    help="candidate_pairs.tsv file(s) to score instead of running retrieval")
     ap.add_argument(
         "--shard", default=None,
         help="i/n: score only Source-1 entities whose crc32(id) %% n == i, so the test set can be "
@@ -673,12 +675,23 @@ def main():
         print(f"shard {i}/{n}: {len(s1)} Source-1 entities")
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(
-        s1, s2, s3, max_candidates=args.max_candidates,
-        max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
+    if args.candidates_file:
+        # score exactly the candidates another run retrieved (e.g. approach 2's
+        # shards), skipping the slow retrieval and keeping the two models'
+        # scores on identical pairs so they can be averaged
+        from shared.submission import read_id_map
+        keep = set(all_s1_ids)
+        candidates = {}
+        for path in args.candidates_file:
+            candidates.update({k: v for k, v in read_id_map(path).items() if k in keep})
+        candidates = {k: candidates.get(k, []) for k in all_s1_ids}
+    else:
+        candidates = block(
+            s1, s2, s3, max_candidates=args.max_candidates,
+            max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+            use_phonetic=use_phonetic,
+        )
+        candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(model, tokenizer, candidates, s1, s2, s3)
     out_dir = Path(args.output_dir)
     if args.dump_scores:
