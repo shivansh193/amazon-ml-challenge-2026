@@ -74,7 +74,7 @@ cross-encoder separates look-alikes that cosine could not, so F is close to
 the retrieval ceiling.
 
 Approach 5 (country blocking + fine-tuned multilingual BERT embeddings +
-FAISS IVF + Jaro-Winkler) scored 0.7554 at threshold 0.80**, with
+FAISS IVF + Jaro-Winkler) scored 0.7554 at threshold 0.80, with
 only 5 candidates per S1 entity. It replaces token blocking entirely: at K=10
 it finds 95.7% of true pairs (87% of entities fully reachable, vs 76% for token
 blocking at K=20). Kaggle T4 run (`kaggle_kernel_approach5/`): bert-base-
