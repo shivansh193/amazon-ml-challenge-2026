@@ -27,6 +27,8 @@ lands (see local_validate() below):
     python approaches/02_ml_classifier_features/run.py --local-validate
 """
 import argparse
+from collections import Counter
+import math
 import re
 import random
 import shutil
@@ -37,6 +39,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
+from rapidfuzz.distance import Levenshtein
 from rapidfuzz.process import cpdist
 from sklearn.feature_extraction.text import TfidfVectorizer
 from xgboost import XGBClassifier
@@ -56,7 +59,7 @@ from shared.blocking import (  # noqa: E402
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
-from shared.text_utils import normalize_address, normalize_name, tokenize  # noqa: E402
+from shared.text_utils import legal_form, normalize_address, normalize_name, tokenize  # noqa: E402
 
 # TF-IDF IDF stats from a random sample; fitting char n-grams on all ~12M
 # records needs far more RAM than a 16GB machine has, for no real gain.
@@ -87,6 +90,14 @@ FEATURE_NAMES = [
     "number_jaccard",
     "name_partial_ratio",
     "address_ratio",
+    # scripts/research harness (docs/RESEARCH_REMAINING_GAP.md): +0.031 F_0.5
+    # together on char-retrieved validation candidates, India +0.04
+    "house_num_similarity", "numbers_fuzzy_frac", "house_num_any_close",
+    "shared_name_idf_frac", "shared_name_max_idf", "candidate_name_log_count", "s1_name_idf_mass",
+    "unmatched_idf_s1", "unmatched_idf_candidate",
+    "skeleton_name_token_set", "skeleton_name_token_sort", "skeleton_address_token_set",
+    "legal_form_match", "candidate_has_legal_form",
+    "raw_name_ratio", "raw_name_token_set", "raw_name_token_sort",
 ]
 
 
@@ -113,6 +124,48 @@ def _number_features(addr_a: str, addr_b: str) -> tuple[float, float]:
     return float(na[0] == nb[0]), len(sa & sb) / len(sa | sb)
 
 
+def _numbers(addr: str) -> list[str]:
+    return [n.lstrip("0") or "0" for n in _NUMBER_RE.findall(addr)]
+
+
+def _fuzzy_number_features(addr_a: str, addr_b: str) -> tuple[float, float, float]:
+    """Noise damages house numbers ("1219" for "219"): first-number edit
+    similarity, share of one side's numbers within one edit on the other, and
+    whether a leading number is close to any number on the other side."""
+    na, nb = _numbers(addr_a), _numbers(addr_b)
+    if not na or not nb:
+        return 0.5, 0.5, 0.5
+
+    def close(x, y):
+        return x == y or (len(x) >= 2 and len(y) >= 2 and Levenshtein.distance(x, y) <= 1)
+
+    first = Levenshtein.normalized_similarity(na[0], nb[0])
+    frac = sum(any(close(x, y) for y in nb) for x in na) / len(na)
+    return first, frac, float(any(close(x, y) for x in na[:2] for y in nb))
+
+
+_SKELETON_MAP = str.maketrans({"c": "k", "q": "k", "z": "s", "v": "w", "x": "k", "j": "g"})
+_VOWELS_RE = re.compile(r"[aeiouyh]")
+
+
+def _skeleton(text: str) -> str:
+    """Consonant skeleton per token: transliterations of the same Indic name
+    ("Laxmi"/"Lakshmi") differ mostly in vowels and a few consonant spellings."""
+    out = []
+    for t in text.split():
+        t = t.replace("ph", "f").replace("sh", "s").translate(_SKELETON_MAP)
+        t = t[0] + _VOWELS_RE.sub("", t[1:]) if t else t
+        out.append(re.sub(r"(.)+", r"", t))
+    return " ".join(out)
+
+
+def _cached(record: dict, key: str, fn):
+    # per-record derived values, computed once and reused across its pairs
+    if key not in record:
+        record[key] = fn()
+    return record[key]
+
+
 def _normalize_record(row) -> dict:
     country = row.country.strip().lower()
     norm_name = normalize_name(row.business_name)
@@ -122,6 +175,7 @@ def _normalize_record(row) -> dict:
         "name": norm_name,
         "address": norm_addr,
         "country": country,
+        "raw_name": row.business_name,
     }
 
 
@@ -150,12 +204,51 @@ class Featurizer:
         self.name_vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
         self.address_vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
         self._fitted = False
+        self.name_df: dict[str, Counter] = {}
+        self.name_n: dict[str, int] = {}
+        self.name_count: dict[str, Counter] = {}
+
+    def set_pool(self, records):
+        """Name-token document frequencies and exact-name counts, per country,
+        over the records being matched (training candidates when training,
+        the test pool's candidates at inference). Per country and taken from
+        the pool itself, so a country absent from train (France) gets its own
+        statistics with no country-specific code."""
+        self.name_df, self.name_n, self.name_count = {}, {}, {}
+        for r in records:
+            c = r["country"]
+            self.name_df.setdefault(c, Counter()).update(set(r["name"].split()))
+            self.name_count.setdefault(c, Counter())[r["name"]] += 1
+            self.name_n[c] = self.name_n.get(c, 0) + 1
+        return self
+
+    def _idf(self, country: str, token: str) -> float:
+        n = self.name_n.get(country, 0)
+        return math.log((n + 1) / (self.name_df.get(country, {}).get(token, 0) + 1))
+
+    def _name_pool_features(self, rec_a: dict, rec_b: dict) -> list[float]:
+        c = rec_b["country"]
+        ta, tb = set(rec_a["name"].split()), set(rec_b["name"].split())
+        shared, union = ta & tb, ta | tb
+        idf = {t: self._idf(c, t) for t in union}
+        weight = sum(idf.values()) or 1.0
+
+        def unmatched(x, other):  # a typo'd token still counts as matched
+            return sum(idf[t] for t in x if not any(fuzz.ratio(t, o) >= 80 for o in other))
+
+        count = self.name_count.get(c, {}).get(rec_b["name"], 0)
+        return [
+            sum(idf[t] for t in shared) / weight, max((idf[t] for t in shared), default=0.0),
+            math.log1p(count), sum(idf[t] for t in ta),
+            unmatched(ta, tb), unmatched(tb, ta),
+        ]
 
     def fit(self, records: list[dict]):
         names = [r["name"] for r in records] or [""]
         addresses = [r["address"] for r in records] or [""]
         self.name_vectorizer.fit(names)
         self.address_vectorizer.fit(addresses)
+        self.set_pool([r for r in records if not r["entity_id"].startswith("S1")])
         self._fitted = True
         return self
 
@@ -219,7 +312,32 @@ class Featurizer:
             np.array([_number_features(a, b) for a, b in zip(addrs_a, addrs_b)]).reshape(-1, 2),
             fz(fuzz.partial_ratio, names_a, names_b),
             fz(fuzz.ratio, addrs_a, addrs_b),
+            *self._research_features(pairs),
         ])
+
+    def _research_features(self, pairs):
+        nums = np.array([_fuzzy_number_features(a["address"], b["address"]) for a, b in pairs]).reshape(-1, 3)
+        pool = np.array([self._name_pool_features(a, b) for a, b in pairs]).reshape(-1, 6)
+        skel = [(_cached(a, "_skel", lambda a=a: (_skeleton(a["name"]), _skeleton(a["address"]))),
+                 _cached(b, "_skel", lambda b=b: (_skeleton(b["name"]), _skeleton(b["address"])))) for a, b in pairs]
+
+        def fz(scorer, xa, xb):
+            return cpdist(xa, xb, scorer=scorer, workers=-1, dtype=np.float64) / 100
+
+        sna, snb = [x[0][0] for x in skel], [x[1][0] for x in skel]
+        forms = [(_cached(a, "_legal", lambda a=a: legal_form(a.get("raw_name", ""))),
+                  _cached(b, "_legal", lambda b=b: legal_form(b.get("raw_name", "")))) for a, b in pairs]
+        legal = np.array([(0.5 if fa is None or fb is None else float(fa == fb), float(fb is not None))
+                          for fa, fb in forms]).reshape(-1, 2)
+        ra = [a.get("raw_name", "").lower() for a, _ in pairs]
+        rb = [b.get("raw_name", "").lower() for _, b in pairs]
+        return [
+            nums, pool,
+            fz(fuzz.token_set_ratio, sna, snb), fz(fuzz.token_sort_ratio, sna, snb),
+            fz(fuzz.token_set_ratio, [x[0][1] for x in skel], [x[1][1] for x in skel]),
+            legal,
+            fz(fuzz.ratio, ra, rb), fz(fuzz.token_set_ratio, ra, rb), fz(fuzz.token_sort_ratio, ra, rb),
+        ]
 
 
 def build_pairs_labeled(
@@ -385,6 +503,7 @@ def _train_classifier_on(
     if len(all_records) > TFIDF_FIT_SAMPLE:
         all_records = random.Random(seed).sample(all_records, TFIDF_FIT_SAMPLE)
     featurizer.fit(all_records)
+    featurizer.set_pool(other_records.values())
 
     pairs, labels = build_pairs_labeled(
         candidates, truth, s1_records, other_records,
@@ -422,6 +541,7 @@ def predict_probs(clf, featurizer: Featurizer, candidates, s1, s2, s3, batch_siz
     needed = {cid for ids in candidates.values() for cid in ids}
     s1_records = _records_by_id(s1, set(candidates))
     other_records = {**_records_by_id(s2, needed), **_records_by_id(s3, needed)}
+    featurizer.set_pool(other_records.values())
 
     scored: dict[str, list[tuple[str, float]]] = {}
     keys, pairs = [], []
@@ -587,6 +707,7 @@ def main():
         "--local-validate", action="store_true",
         help="sweep thresholds on a held-out split of train/ instead of writing a submission",
     )
+    ap.add_argument("--dump-scores", default=None, help="pickle the raw per-pair test scores here")
     ap.add_argument(
         "--retrieval", choices=["token", "char"], default="token",
         help="candidate retrieval: word-token blocking, or char-trigram TF-IDF "
@@ -635,6 +756,14 @@ def main():
     )
     candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(clf, featurizer, candidates, s1, s2, s3)
+    if args.dump_scores:
+        # raw per-pair scores, for averaging with approach 4 later
+        import pickle
+        try:
+            with open(args.dump_scores, "wb") as f:
+                pickle.dump(scored, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as e:  # never lose the submission over the optional dump
+            print(f"WARNING: could not dump scores ({e})")
     if not args.no_exclusive:
         scored = exclusive_assignment(scored)
 

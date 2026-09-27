@@ -95,7 +95,31 @@ _LEADING_ZEROS_RE = re.compile(r"\b0+(\d)")
 PLACEHOLDER_PATTERN = re.compile(r"\bn\s*/\s*a\b|\b(?:null|none|nil)\b", re.IGNORECASE)
 
 # landmark-style filler that carries no matching signal ("near sbi atm", "opp city mall")
-LANDMARK_PATTERN = re.compile(r"\b(near|opp|opposite|behind|next to)\b.*")
+# Only up to the next comma: ".*" deleted everything after the landmark,
+# including city and state, on 11% of Indian addresses ("46/1106,
+# Dhanalakshmi Road, Near Amani Auditorium, Kannur, Kerala" kept only
+# "46 1106 dhanalakshmi road").
+LANDMARK_PATTERN = re.compile(r"\b(?:near|opp|opposite|behind|next to)\b[^,]*")
+
+# Legal form read from the RAW name -- normalize_name strips it, but the
+# data's distractors are mostly near-copies with the form swapped: a form
+# conflict is in 0.4% of true candidate pairs vs 16.2% of false ones.
+LEGAL_FORMS = [
+    ("llc", r"l\.?\s*l\.?\s*c\.?"), ("llp", r"l\.?\s*l\.?\s*p\.?"), ("inc", r"inc\.?|incorporated"),
+    ("corp", r"corp\.?|corporation"), ("pc", r"p\.\s*c\.?|pc"), ("co", r"co\.?|company"),
+    ("lp", r"l\.?\s*p\.?"), ("pvtltd", r"(?:pvt\.?|private)\s*(?:ltd\.?|limited)"),
+    ("ltd", r"ltd\.?|limited"), ("trust", r"trust"),
+]
+_LEGAL_FORM_RES = [(k, re.compile(r"(?:^|[\s\[\(,])(?:" + p + r")(?:\]|\)|,|\s|$)")) for k, p in LEGAL_FORMS]
+
+
+def legal_form(raw_name: str):
+    """First legal form found in a raw (un-normalized) business name, or None."""
+    n = raw_name.lower()
+    for k, rx in _LEGAL_FORM_RES:
+        if rx.search(n):
+            return k
+    return None
 
 STOPWORD_TOKENS = {"the", "and", "of", "a", "an", "in", "at"}
 

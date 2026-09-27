@@ -80,9 +80,11 @@ from shared.blocking import (  # noqa: E402
 from shared.data_loader import ground_truth_to_dict, load_split  # noqa: E402
 from shared.eval import macro_f_beta, train_val_split  # noqa: E402
 from shared.submission import exclusive_assignment, write_candidate_pairs, write_matching_results  # noqa: E402
+from shared.text_utils import legal_form  # noqa: E402
 
 DEFAULT_MODEL_NAME = "distilbert-base-uncased"
-DEFAULT_MAX_LENGTH = 64
+# 64 truncated 13% of India pairs (long multi-part addresses); all fit at 96
+DEFAULT_MAX_LENGTH = 96
 
 # re-exported for test_run.py / anyone importing this module's `block`
 block = block_candidates
@@ -92,9 +94,13 @@ def build_pair_text(record_a: dict, record_b: dict) -> tuple[str, str]:
     """Serialize two normalized records (dicts with name/address/country, as
     produced by shared.blocking.records_lookup) into a (text_a, text_b) pair
     for the tokenizer's native two-sequence encoding."""
-    text_a = f"{record_a['name']} | {record_a['address']} | {record_a['country']}"
-    text_b = f"{record_b['name']} | {record_b['address']} | {record_b['country']}"
-    return text_a, text_b
+    # the legal form goes back in: normalize_name strips it, but the data's
+    # distractors are mostly near-copies with the form swapped (a conflict in
+    # 0.4% of true candidate pairs vs 16.2% of false ones)
+    def text(r):
+        name = f"{r['name']} {r.get('legal') or ''}".strip()
+        return f"{name} | {r['address']} | {r['country']}"
+    return text(record_a), text(record_b)
 
 
 def build_pairs_labeled(
@@ -173,7 +179,7 @@ class _ConstantPairClassifier:
         return np.full(len(pairs), p, dtype=np.float32)
 
 
-_MODEL_VERSION = 1
+_MODEL_VERSION = 2  # input text now carries the legal form
 _TRANSFORMER_META = "meta.json"
 _CONSTANT_PKL = "constant.joblib"
 
@@ -223,7 +229,10 @@ def _records_for(df, ids=None) -> dict[str, dict]:
     dicts is several GB -- callers pass just what they use)."""
     if ids is not None:
         df = df[df["entity_id"].isin(ids)]
-    return records_lookup(normalize_records(df))
+    records = records_lookup(normalize_records(df))
+    for eid, raw in zip(df["entity_id"], df["business_name"]):
+        records[eid]["legal"] = legal_form(raw)
+    return records
 
 
 def _device() -> str:
@@ -472,6 +481,8 @@ def local_validate(
     extra_candidates: list[str] | None = None,
     max_train_entities: int = 20_000,
     max_val_entities: int = 50_000,
+    save_model_dir: str | None = None,
+    dump_scores: str | None = None,
 ):
     """Split train_ground_truth.tsv's source1 ids into train/val, fine-tune
     ONLY on the train portion, block+predict on the val portion's source1
@@ -518,6 +529,9 @@ def local_validate(
         max_train_entities=max_train_entities, candidates=all_candidates,
     )
     del all_candidates
+    if save_model_dir:
+        save_model(save_model_dir, model, tokenizer)
+        _log(f"saved model -> {save_model_dir}")
 
     candidate_sizes = [len(v) for v in candidates.values()]
     avg_candidates = sum(candidate_sizes) / len(candidate_sizes) if candidate_sizes else 0.0
@@ -531,6 +545,14 @@ def local_validate(
     print(f"Avg candidates per Source-1 entity: {avg_candidates:.1f} (cap={max_candidates})")
 
     scored = predict_probs(model, tokenizer, candidates, s1_val, s2, s3)
+    if dump_scores:
+        # same layout as scripts/decoding_lab.py, so approach 2 and 4 validation
+        # scores can be averaged entity by entity
+        import pickle
+        country = dict(zip(s1_val["entity_id"], s1_val["country"].str.strip().str.lower()))
+        with open(dump_scores, "wb") as f:
+            pickle.dump({"scored": scored, "candidates": candidates, "truth": truth_val, "country": country},
+                        f, protocol=pickle.HIGHEST_PROTOCOL)
     exclusive = exclusive_assignment(scored)
     for threshold in thresholds:
         score = macro_f_beta({sid: set(v) for sid, v in apply_threshold(scored, threshold).items()}, truth_val)
@@ -623,6 +645,7 @@ def main():
             epochs=args.epochs, max_train_entities=args.max_train_entities,
             max_val_entities=args.max_val_entities, batch_size=args.batch_size, lr=args.learning_rate,
             use_phonetic=use_phonetic, extra_candidates=args.extra_candidates,
+            save_model_dir=args.save_model, dump_scores=args.dump_scores,
         )
         return
 
