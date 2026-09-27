@@ -57,7 +57,8 @@ from shared.text_utils import normalize_address_series, normalize_name_series  #
 DEFAULT_MODEL = "bert-base-multilingual-cased"
 EMB_DIM = 256
 MAX_LEN = 64
-K_GRID = (3, 5, 8, 10)
+K_GRID = (3, 5, 8, 10, 15)  # 15 only exists when the char-trigram union adds candidates
+K_DENSE = 10  # dense (IVF) candidates per S1 before the optional char-trigram union
 THRESHOLDS = np.round(np.arange(0.40, 0.99, 0.02), 2)  # coarse pass; refined in 0.005 steps around the best
 # k-means sample per IVF list: 256 is faiss's own cap per centroid (it subsamples above that).
 # Capped in points too: with 16*sqrt(n) cells the US pool would otherwise train on all 6.2M
@@ -432,18 +433,53 @@ def _country(df):
     return df["country"].str.strip().str.lower().to_numpy()
 
 
+def char_pairs(s1_df, other_df, s1_rows, n):
+    """Top-n char-trigram TF-IDF candidates (shared.char_blocking) for the given S1 rows,
+    as global (s1, other) index arrays. Catches what the embedding misses: typos,
+    empty addresses, native-script names (its extra passes target those)."""
+    from shared.char_blocking import char_block_candidates
+    cands = char_block_candidates(s1_df.iloc[s1_rows], other_df, other_df.iloc[:0], max_candidates=n)
+    s1_pos = pd.Index(s1_df["entity_id"])
+    other_pos = pd.Index(other_df["entity_id"])
+    ids = [(a, b) for a, bs in cands.items() for b in bs]
+    if not ids:
+        return np.zeros(0, np.int32), np.zeros(0, np.int32)
+    a, b = zip(*ids)
+    return s1_pos.get_indexer(list(a)).astype(np.int32), other_pos.get_indexer(list(b)).astype(np.int32)
+
+
+def pair_cosine(v1, vo, s, o, chunk=1_000_000):
+    out = np.empty(len(s), np.float32)
+    for i in range(0, len(s), chunk):
+        a = np.asarray(v1[s[i:i + chunk]], np.float32)
+        b = np.asarray(vo[o[i:i + chunk]], np.float32)
+        out[i:i + chunk] = (a * b).sum(1)
+    return out
+
+
 def _candidates(enc, tok, s1, other, workdir, tag, k, k_rev, nprobe, s1_query_mask=None,
-                metric="ip", cells_per_sqrt=4, reuse=False):
+                metric="ip", cells_per_sqrt=4, reuse=False, char_n=0):
     v1 = encode_to_memmap(enc, tok, joint_texts(s1), Path(workdir) / f"{tag}_s1.npy", reuse=reuse)
     vo = encode_to_memmap(enc, tok, joint_texts(other), Path(workdir) / f"{tag}_other.npy", reuse=reuse)
     enc.cpu()  # encoding is done; give faiss the whole GPU (the resident encoder + torch cache caused an OOM)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    s, o, sim = retrieve(v1, vo, _country(s1), _country(other), k, k_rev, nprobe, s1_query_mask,
+    s, o, sim = retrieve(v1, vo, _country(s1), _country(other), min(k, K_DENSE), k_rev, nprobe, s1_query_mask,
                          metric=metric, cells_per_sqrt=cells_per_sqrt)
+    s, o, sim = top_k_union(s, o, sim, min(k, K_DENSE))
+    _log(f"dense candidates: {len(s)} pairs")
+    if char_n > 0:
+        rows = np.arange(len(s1)) if s1_query_mask is None else np.flatnonzero(s1_query_mask)
+        cs, co = char_pairs(s1, other, rows, char_n)
+        dense_keys = s.astype(np.int64) * len(other) + o
+        new = ~np.isin(cs.astype(np.int64) * len(other) + co, dense_keys)
+        _log(f"char-trigram candidates: {len(cs)} pairs, {int(new.sum())} not found by the dense index")
+        s = np.concatenate([s, cs[new]])
+        o = np.concatenate([o, co[new]])
+        sim = np.concatenate([sim, pair_cosine(v1, vo, cs[new], co[new])])
+        s, o, sim = top_k_union(s, o, sim, k)  # re-sort by S1 then cosine; cap never cuts below k
     del v1, vo
     gc.collect()
-    s, o, sim = top_k_union(s, o, sim, k)
     _log(f"candidates: {len(s)} pairs")
     return s, o, sim
 
@@ -473,9 +509,13 @@ def local_validate(args):
         gc.collect()
     enc.eval()
 
+    if args.n_val and args.n_val < len(val_ids):  # bounds char retrieval + grid time; same split, random subset
+        val_ids = list(np.random.default_rng(0).choice(np.array(val_ids, dtype=object), args.n_val, replace=False))
     val_mask = s1["entity_id"].isin(set(val_ids)).to_numpy()
-    s, o, sim = _candidates(enc, tok, s1, other, args.workdir, "train", max(K_GRID), args.k_rev, args.nprobe, val_mask,
-                            metric=args.metric, cells_per_sqrt=args.cells_per_sqrt, reuse=args.reuse_embeddings)
+    k_grid = [k for k in K_GRID if k <= K_DENSE + args.char_union]
+    s, o, sim = _candidates(enc, tok, s1, other, args.workdir, "train", max(k_grid), args.k_rev, args.nprobe, val_mask,
+                            metric=args.metric, cells_per_sqrt=args.cells_per_sqrt, reuse=args.reuse_embeddings,
+                            char_n=args.char_union)
 
     # local val indexing 0..n_val-1 for the vectorized metric
     val_idx = np.flatnonzero(val_mask)
@@ -491,7 +531,7 @@ def local_validate(args):
     hit = np.isin(ls * mx + o, true_s1 * mx + true_other)
 
     rank = _rank_within(s)
-    for k in K_GRID:
+    for k in k_grid:
         m = rank < k
         reach = np.bincount(true_s1, minlength=n_val)
         found = np.bincount(ls[m & hit], minlength=n_val)
@@ -527,7 +567,7 @@ def local_validate(args):
             out.append((float(wn), float(wa), max(wc, 0.0)))
         return out
 
-    for k in K_GRID:  # coarse: weights step 0.1, thresholds step 0.02
+    for k in k_grid:  # coarse: weights step 0.1, thresholds step 0.02
         search(k, simplex(0.1), THRESHOLDS)
         _log(f"coarse grid K={k} done, best so far {best}")
     # fine: weights step 0.02 within 0.1 of the best, thresholds step 0.005 within 0.04
@@ -581,7 +621,7 @@ def local_validate(args):
 
     best.update({"f05_global": best["f05"], "f05": f_final, "margin": margin, "threshold": t_margin,
                  "threshold_by_country": by_country, "k_rev": args.k_rev, "nprobe": args.nprobe,
-                 "metric": args.metric, "cells_per_sqrt": args.cells_per_sqrt,
+                 "metric": args.metric, "cells_per_sqrt": args.cells_per_sqrt, "char_union": args.char_union,
                  "model_name": args.model_name, "dim": args.dim})
     (out_dir / "params.json").write_text(json.dumps(best, indent=2))
     for t in sorted(set(THRESHOLDS.tolist()) | set(np.round(np.arange(best["threshold"] - 0.02, best["threshold"] + 0.021, 0.005), 3).tolist())):
@@ -599,7 +639,8 @@ def predict_test(args):
     enc, tok = load_encoder(params["model_name"], params["dim"], args.encoder_path)
     s, o, sim = _candidates(enc, tok, s1, other, args.workdir, args.split, params["K"],
                             params["k_rev"], params["nprobe"], metric=params.get("metric", "ip"),
-                            cells_per_sqrt=params.get("cells_per_sqrt", 4), reuse=args.reuse_embeddings)
+                            cells_per_sqrt=params.get("cells_per_sqrt", 4), reuse=args.reuse_embeddings,
+                            char_n=params.get("char_union", 0))
     del enc
     gc.collect()
     jn, ja = jw_features(s1, other, s, o)
@@ -643,6 +684,9 @@ def main():
     ap.add_argument("--nprobe", type=int, default=256, help="IVF Voronoi cells scanned per query")
     ap.add_argument("--cells-per-sqrt", type=float, default=16, help="IVF cells = this * sqrt(n) (GPU; CPU uses 4)")
     ap.add_argument("--metric", default="l2", choices=["l2", "ip"], help="IVF distance (same ranking on unit vectors)")
+    ap.add_argument("--char-union", type=int, default=0,
+                    help="also add each S1's top-N char-trigram TF-IDF candidates (shared.char_blocking)")
+    ap.add_argument("--n-val", type=int, default=0, help="--local-validate on a random subset of val entities (0 = all)")
     ap.add_argument("--reuse-embeddings", action="store_true",
                     help="load <workdir>/<split>_{s1,other}.npy if present instead of re-encoding")
     ap.add_argument("--encoder-path", default=None,
