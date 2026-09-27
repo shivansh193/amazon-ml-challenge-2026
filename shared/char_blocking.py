@@ -15,6 +15,7 @@ bound the sparse product), and each S1 entity keeps its top `max_candidates`
 records by cosine, best first -- the order hard-negative mining relies on.
 """
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -56,6 +57,22 @@ def record_text(records: pd.DataFrame, fields: str = "name+address") -> pd.Serie
     if fields == "name":
         return name
     return name + " " + records["address"].fillna("")
+
+
+_SKELETON_MAP = str.maketrans({"c": "k", "q": "k", "z": "s", "v": "w", "x": "k", "j": "g"})
+_VOWELS_RE = re.compile(r"[aeiouyh]")
+
+
+def skeleton(text: str) -> str:
+    """Consonant skeleton per token. A transliterated Indic name ("klasik
+    kansaltents" from "क्लासिक कंसल्टेंट्स") and its English form ("classic
+    consultants") share few trigrams but the same skeleton ("klsk knsltnts")."""
+    out = []
+    for t in text.split():
+        t = t.replace("ph", "f").replace("sh", "s").translate(_SKELETON_MAP)
+        t = t[0] + _VOWELS_RE.sub("", t[1:]) if t else t
+        out.append(re.sub(r"(.)\1+", r"\1", t))
+    return " ".join(out)
 
 
 _INDIC_SCRIPT_RE = r"[ऀ-ൿ]"
@@ -127,6 +144,7 @@ def char_block_candidates(
     ngram_range: tuple[int, int] = (3, 3),
     reverse_k: int = 0,
     query_keep: int = 0,
+    skeleton_pass: bool = False,
     **_token_blocking_kwargs,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] like block_candidates.
@@ -157,12 +175,20 @@ def char_block_candidates(
                            p["entity_id"].to_numpy(), max_candidates, max_df, ngram_range, reverse_k,
                            query_keep=query_keep)
         if extra_k > 0:
-            for sub, field in ((p[p["_no_address"]], "name"), (p[p["_indic_name"]], "address")):
+            indic = p[p["_indic_name"]]
+            passes = [
+                (p[p["_no_address"]], record_text(q, "name"), lambda d: record_text(d, "name")),
+                (indic, q["address"].fillna(""), lambda d: d["address"].fillna("")),
+                # skeleton of the (transliterated) name + address: native-script
+                # names with cut-down addresses were the largest group of
+                # never-retrieved validation records
+                (indic, record_text(q, "name").map(skeleton) + " " + q["address"].fillna(""),
+                 lambda d: record_text(d, "name").map(skeleton) + " " + d["address"].fillna("")),
+            ][: 3 if skeleton_pass else 2]
+            for sub, q_text, p_text in passes:
                 if sub.empty:
                     continue
-                q_text = q[field].fillna("") if field == "address" else record_text(q, "name")
-                p_text = sub[field].fillna("") if field == "address" else record_text(sub, "name")
-                extra = _char_topk(q_text, p_text, sub["entity_id"].to_numpy(), extra_k, max_df, ngram_range)
+                extra = _char_topk(q_text, p_text(sub), sub["entity_id"].to_numpy(), extra_k, max_df, ngram_range)
                 found = [list(dict.fromkeys(a + b)) for a, b in zip(found, extra)]
         for s1_id, ids in zip(q["entity_id"], found):
             candidates[s1_id] = ids

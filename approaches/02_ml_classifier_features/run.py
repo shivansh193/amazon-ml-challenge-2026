@@ -155,7 +155,7 @@ def _skeleton(text: str) -> str:
     for t in text.split():
         t = t.replace("ph", "f").replace("sh", "s").translate(_SKELETON_MAP)
         t = t[0] + _VOWELS_RE.sub("", t[1:]) if t else t
-        out.append(re.sub(r"(.)+", r"", t))
+        out.append(re.sub(r"(.)\1+", r"\1", t))
     return " ".join(out)
 
 

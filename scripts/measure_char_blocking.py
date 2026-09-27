@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--reverse-k", type=int, default=0)
     ap.add_argument("--extra-k", type=int, default=3)
     ap.add_argument("--query-keep", type=int, default=0)
+    ap.add_argument("--skeleton-pass", action="store_true")
     ap.add_argument("--s1-sample-only", action="store_true",
                     help="retrieve only for the validation sample (fast; reverse then sees a subset of S1)")
     args = ap.parse_args()
@@ -49,7 +50,7 @@ def main():
         s1 = s1[s1["entity_id"].isin(val_ids)]
     cands = char_block_candidates(s1, s2, s3, max_candidates=args.max_candidates, max_df=args.max_df,
                                   extra_k=args.extra_k, ngram_range=tuple(args.ngram), reverse_k=args.reverse_k,
-                                  query_keep=args.query_keep)
+                                  query_keep=args.query_keep, skeleton_pass=args.skeleton_pass)
     got = {(s, r) for s in truth for r in cands.get(s, [])}
     oracle = {s: truth[s] & set(cands.get(s, [])) for s in truth}
     sizes = [len(cands.get(s, [])) for s in truth]
