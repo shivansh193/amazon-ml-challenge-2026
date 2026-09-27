@@ -9,7 +9,7 @@ from pathlib import Path
 REPO = Path("/kaggle/working/repo")
 # name -> extra merge_shards.py args
 VARIANTS = {
-    "main": ["--thresholds", "0.5", "0.6", "--noaddr-threshold", "0.3"],
+    "main": ["--thresholds", "0.5", "0.6", "0.8", "0.9", "0.95", "--noaddr-threshold", "0.3"],
     "fr035": ["--thresholds", "0.5", "--noaddr-threshold", "0.3", "--country-thresholds", "france=0.35"],
 }
 
