@@ -45,6 +45,9 @@ def main():
                     help="scripts/deterministic_rules.py output: records the model left unassigned go to the rule's entity")
     ap.add_argument("--rule-override", action="store_true",
                     help="rule pairs also replace the model's assignment of the same record")
+    ap.add_argument("--noaddr-threshold", type=float, default=None,
+                    help="threshold for records with no address (they rank right but score lower; "
+                    "0.3 measured +0.0006 on validation)")
     args = ap.parse_args()
 
     def load(paths):
@@ -77,10 +80,19 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     rules = {}
     if args.rule_pairs:
-        rp = pd.read_csv(args.rule_pairs, sep="	", dtype=str, keep_default_na=False)
+        rp = pd.read_csv(args.rule_pairs, sep="\t", dtype=str, keep_default_na=False)
         rules = dict(zip(rp["record_id"], rp["source1_entity_id"]))
+    noaddr = set()
+    if args.noaddr_threshold is not None:
+        for f in ("test_source2.tsv", "test_source3.tsv"):
+            df = pd.read_csv(Path(args.test_dir) / f, sep="\t", dtype=str, keep_default_na=False,
+                             usecols=["entity_id", "business_address"])
+            noaddr.update(df["entity_id"][df["business_address"].str.strip() == ""])
     for i, t in enumerate(args.thresholds):
-        matches = {s: [c for c, p in pairs if p >= overrides.get(country.get(s), t)] for s, pairs in scored.items()}
+        def keep(s, c, p, t=t):
+            th = overrides.get(country.get(s), t)
+            return p >= (min(th, args.noaddr_threshold) if c in noaddr else th)
+        matches = {s: [c for c, p in pairs if keep(s, c, p)] for s, pairs in scored.items()}
         if rules:
             taken = {c for v in matches.values() for c in v}
             if args.rule_override:

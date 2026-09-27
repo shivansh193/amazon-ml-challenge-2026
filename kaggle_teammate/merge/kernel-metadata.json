@@ -1,0 +1,24 @@
+{
+  "id": "rishabh020194/amlc-merge",
+  "title": "amlc-merge",
+  "code_file": "kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "shivanshkalra/amazon-ml-challenge-2026-data",
+    "shivanshkalra/amazon-ml-challenge-2026-code"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [
+    "rishabh020194/amlc-a2-shard-0",
+    "rishabh020194/amlc-a2-shard-1",
+    "rishabh020194/amlc-a2-shard-2",
+    "rishabh020194/amlc-a2-shard-3",
+    "rishabh020194/amlc-a2-shard-4",
+    "rishabh020194/amlc-a4-score-a",
+    "rishabh020194/amlc-a4-score-b"
+  ]
+}

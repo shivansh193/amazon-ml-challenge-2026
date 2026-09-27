@@ -15,3 +15,17 @@ Planned for 27 Sep (fill in as they happen):
 - approach 2 v4 (34 features): `amazon-ml-2026-approach-2-test-v4`, threshold from `decoding-lab-v4`
 - approach 4 en (legal form, 96 tokens): `amazon-ml-2026-approach-4-en`, threshold from its own validation sweep
 - average of approach 2 v4 + approach 4 en, if validation says it helps
+
+## Tonight's plan (27 Sep, written 16:45) — 4 uploads left, deadline 23:59
+
+Files land automatically (orchestrator in the scratchpad pushes both merges and
+downloads them): `output/final_dict/` (approach 2 + learned Indic dictionary,
+my account) and `output/final_team/` (approach 2 + approach 4 ensemble,
+teammate account). Both are checked with utils/validate_submission.py on Kaggle.
+
+| # | When | matching_results.tsv | candidate_pairs.tsv | Why |
+|---|---|---|---|---|
+| 1 | ~21:45 | `output/final_dict/main/matching_results.tsv` | `output/final_dict/main/candidate_pairs.tsv` | Indic dictionary, threshold 0.5 (test-like optimum), no-address 0.3 |
+| 2 | ~21:45 | `output/final_team/ens/matching_results.tsv` | `output/final_team/a2/candidate_pairs.tsv` | approach 2 + approach 4 average (if approach 4 failed: `final_team/a2/`) |
+| 3 | after 1-2 | France probe of the better one: `final_dict/fr035/` or `final_team/ens_fr035/` (same candidate file as its pipeline) | | France alone at 0.35: the leaderboard is the only France label |
+| 4 | last, before 23:30 | best of 1-3 (or its `matching_results_0.6.tsv` if validation says so) | | |
