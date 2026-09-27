@@ -73,6 +73,31 @@ partial/sort, source flag: all within +/-0.001).
 - Licenses: DistilBERT (Apache 2.0), XGBoost (Apache 2.0) fit the rule.
   anyascii is an offline transliteration table, not an external lookup.
 
+## Afternoon (27 Sep, 15:45) — current state
+
+- Leaderboard: approach 4 char (validation 0.9095) scored **0.895**.
+- Approach 2 v4 (34 features, max_df 0.03 + targeted passes) validates
+  **0.9507 @0.80**; approach 4 en validates **0.9504 @0.85**.
+- **Validation overstates false positives:** 70.6% of approach 2 v4's
+  validation FPs belong to an S1 entity outside the 60k slice. On test all
+  entities compete, so exclusive assignment hands those back. Removing them
+  ("test-like"), approach 2 v4 scores **0.9635 @0.50** (0.9592 @0.80), so the
+  final threshold should be ~0.5-0.6, not 0.8 (projection; probe on the LB).
+- That implies France (15% of test, unseen) scored ~0.76-0.81 in the 0.895
+  file; 12.7% of French entities got no match, mostly because French names
+  are common words dropped at max_df 0.01. Final runs use 0.03.
+- Tried and dead: margin-based acceptance (-0.001), cluster-majority voting
+  of house number / legal form (no separation gain).
+- Final run (teammate account `rishabh020194`, token only via env var):
+  `amlc-a2-shard-0..4` (approach 2 v4 + fixed skeleton + skeleton retrieval
+  pass) -> `amlc-a4-train` (model + validation scores) -> `amlc-a4-score-a/b`
+  (approach 4 on approach 2's top-8 per entity, auto-launched by a watcher)
+  -> merge on Kaggle with `scripts/merge_shards.py --scores-b --weight-b
+  --country-thresholds`. Weight/threshold from `decoding-lab-v5` (your
+  account) + `amlc-a4-train` validation dumps.
+- Submissions left today: 4. Plan: ensemble @~0.55; probe France at a lower
+  threshold; spend the rest on the winning direction.
+
 ## Retrieval results (05:50) — the biggest lever left
 
 `char-variants` on a 50k validation sample (oracle = perfect scorer):
