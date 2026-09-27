@@ -57,7 +57,10 @@ def main():
     data = find("train/train_source1.tsv").parents[1]
     encoder = find("encoder.pt")
     ce = find("cross_encoder/config.json").parent
-    emb = find("emb/train_other.npy").parent
+    # saved embeddings from an approach-5-v2 run if attached; otherwise rerun.py
+    # encodes them into /tmp (adds ~2.5-3h on 2x T4)
+    saved = sorted(Path("/kaggle/input").rglob("emb/train_other.npy"))
+    emb = saved[0].parent if saved else Path("/tmp/emb")
     print(f"code={code} data={data} encoder={encoder} ce={ce} emb={emb}", flush=True)
     if REPO.exists():
         shutil.rmtree(REPO)

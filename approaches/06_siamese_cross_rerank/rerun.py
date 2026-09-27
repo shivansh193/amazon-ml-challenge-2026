@@ -157,6 +157,7 @@ def main():
     ap.add_argument("--metric", default="ip", choices=["ip", "l2"])
     ap.add_argument("--cells-per-sqrt", type=float, default=4)
     args = ap.parse_args()
+    Path(args.workdir).mkdir(parents=True, exist_ok=True)  # embeddings get encoded here if none are saved
 
     enc, tok = a5.load_encoder(a5.DEFAULT_MODEL, a5.EMB_DIM, args.encoder_path)
     enc.eval()
