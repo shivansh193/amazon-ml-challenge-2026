@@ -57,8 +57,10 @@ from shared.text_utils import normalize_address_series, normalize_name_series  #
 DEFAULT_MODEL = "bert-base-multilingual-cased"
 EMB_DIM = 256
 MAX_LEN = 64
-K_GRID = (5, 10, 20)
-THRESHOLDS = np.round(np.arange(0.50, 0.99, 0.02), 2)
+K_GRID = (3, 5, 8, 10)
+THRESHOLDS = np.round(np.arange(0.40, 0.99, 0.02), 2)  # coarse pass; refined in 0.005 steps around the best
+# k-means sample per IVF list: 256 is faiss's own cap per centroid (it subsamples above that)
+IVF_POINTS_PER_LIST = 256
 
 _T0 = time.time()
 
@@ -260,7 +262,7 @@ def ivf_search(base, queries, k, nprobe=32, flat_below=50_000, chunk=500_000):
             torch.cuda.empty_cache()  # hand the encoder's cached activations back before faiss allocates
         index = faiss.index_cpu_to_gpu(_gpu_resources(faiss), 0, index)
     if n >= flat_below:
-        sample = np.random.default_rng(0).choice(n, min(n, max(64 * nlist, 200_000)), replace=False)
+        sample = np.random.default_rng(0).choice(n, min(n, max(IVF_POINTS_PER_LIST * nlist, 200_000)), replace=False)
         index.train(np.asarray(base[np.sort(sample)], dtype=np.float32))
         if use_gpu:  # a plain attribute set is silently ignored on GPU indexes
             faiss.GpuParameterSpace().set_index_parameter(index, "nprobe", nprobe)
@@ -364,18 +366,22 @@ def local_validate(args):
     s1_pos = pd.Index(s1["entity_id"])
     other_pos = pd.Index(other["entity_id"])
 
-    # fine-tune on train-split pairs only
-    pairs = gt[gt["source1_entity_id"].isin(set(train_ids)) & (gt["matched_entity_ids"] != "")]
-    pairs = pairs.assign(m=pairs["matched_entity_ids"].str.split(",")).explode("m")
-    pairs = pairs.sample(n=min(len(pairs), args.max_train_pairs), random_state=0)
-    a = joint_texts(s1.iloc[s1_pos.get_indexer(pairs["source1_entity_id"])])
-    b = joint_texts(other.iloc[other_pos.get_indexer(pairs["m"])])
-    _log(f"fine-tuning {args.model_name} on {len(a)} pairs")
-    enc, tok = load_encoder(args.model_name, args.dim)
-    finetune(enc, tok, a, b, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr)
-    torch.save(enc.state_dict(), out_dir / "encoder.pt")
-    del a, b, pairs
-    gc.collect()
+    if args.encoder_path:  # reuse an encoder already fine-tuned on this same train split
+        _log(f"reusing fine-tuned encoder {args.encoder_path}")
+        enc, tok = load_encoder(args.model_name, args.dim, args.encoder_path)
+    else:  # fine-tune on train-split pairs only
+        pairs = gt[gt["source1_entity_id"].isin(set(train_ids)) & (gt["matched_entity_ids"] != "")]
+        pairs = pairs.assign(m=pairs["matched_entity_ids"].str.split(",")).explode("m")
+        pairs = pairs.sample(n=min(len(pairs), args.max_train_pairs), random_state=0)
+        a = joint_texts(s1.iloc[s1_pos.get_indexer(pairs["source1_entity_id"])])
+        b = joint_texts(other.iloc[other_pos.get_indexer(pairs["m"])])
+        _log(f"fine-tuning {args.model_name} on {len(a)} pairs")
+        enc, tok = load_encoder(args.model_name, args.dim)
+        finetune(enc, tok, a, b, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr)
+        torch.save(enc.state_dict(), out_dir / "encoder.pt")
+        del a, b, pairs
+        gc.collect()
+    enc.eval()
 
     val_mask = s1["entity_id"].isin(set(val_ids)).to_numpy()
     s, o, sim = _candidates(enc, tok, s1, other, args.workdir, "train", max(K_GRID), args.k_rev, args.nprobe, val_mask)
@@ -405,33 +411,50 @@ def local_validate(args):
     _log("jaro-winkler features done")
 
     best = {"f05": -1.0}
-    weights = [(wn, wa, round(1 - wn - wa, 1)) for wn, wa in itertools.product(np.arange(0, 1.01, 0.1), repeat=2)
-               if wn + wa <= 1.0 + 1e-9]
-    for k in K_GRID:
+
+    def search(k, weights, thresholds):
+        nonlocal best
         m = rank < k
         ls_k, o_k, hit_k = ls[m], o[m], hit[m]
         for wn, wa, wc in weights:
             score = wn * jn[m] + wa * ja[m] + wc * sim[m]
             ex = exclusive_mask(ls_k, o_k, score)
-            for t in THRESHOLDS:
+            for t in thresholds:
                 p = ex & (score >= t)
                 f = macro_f05(ls_k[p], o_k[p], true_s1, true_other, n_val, hit=hit_k[p])
                 if f > best["f05"]:
-                    best = {"f05": f, "K": int(k), "w_name": float(round(wn, 1)), "w_addr": float(round(wa, 1)),
+                    best = {"f05": f, "K": int(k), "w_name": float(wn), "w_addr": float(wa),
                             "w_cos": float(wc), "threshold": float(t)}
-        _log(f"grid K={k} done, best so far {best}")
+
+    def simplex(step, centre=None, radius=None):
+        grid = np.round(np.arange(0, 1 + 1e-9, step), 3)
+        out = []
+        for wn, wa in itertools.product(grid, repeat=2):
+            wc = round(1 - wn - wa, 3)
+            if wc < -1e-9 or (centre and (abs(wn - centre[0]) > radius or abs(wa - centre[1]) > radius)):
+                continue
+            out.append((float(wn), float(wa), max(wc, 0.0)))
+        return out
+
+    for k in K_GRID:  # coarse: weights step 0.1, thresholds step 0.02
+        search(k, simplex(0.1), THRESHOLDS)
+        _log(f"coarse grid K={k} done, best so far {best}")
+    # fine: weights step 0.02 within 0.1 of the best, thresholds step 0.005 within 0.04
+    fine_t = np.round(np.arange(best["threshold"] - 0.04, best["threshold"] + 0.0401, 0.005), 3)
+    search(best["K"], simplex(0.02, (best["w_name"], best["w_addr"]), 0.1 + 1e-9), fine_t)
+    _log(f"fine grid done, best {best}")
 
     best.update({"k_rev": args.k_rev, "nprobe": args.nprobe, "model_name": args.model_name, "dim": args.dim})
     (out_dir / "params.json").write_text(json.dumps(best, indent=2))
     m = rank < best["K"]
     score = best["w_name"] * jn[m] + best["w_addr"] * ja[m] + best["w_cos"] * sim[m]
     ex = exclusive_mask(ls[m], o[m], score)
-    for t in THRESHOLDS:
+    for t in sorted(set(THRESHOLDS.tolist()) | set(np.round(np.arange(best["threshold"] - 0.02, best["threshold"] + 0.021, 0.005), 3).tolist())):
         p = score >= t
         plain = macro_f05(ls[m][p], o[m][p], true_s1, true_other, n_val, hit=hit[m][p])
         px = p & ex
         excl = macro_f05(ls[m][px], o[m][px], true_s1, true_other, n_val, hit=hit[m][px])
-        print(f"threshold={t:.2f}  macro F_0.5={plain:.4f}  exclusive={excl:.4f}")
+        print(f"threshold={t:.3f}  macro F_0.5={plain:.4f}  exclusive={excl:.4f}", flush=True)
     _log(f"best: {best}")
 
 
@@ -477,9 +500,10 @@ def main():
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--lr", type=float, default=3e-5)
-    ap.add_argument("--k-rev", type=int, default=2, help="S1 neighbours kept per S2/S3 record (reverse search)")
-    ap.add_argument("--nprobe", type=int, default=32)
-    ap.add_argument("--encoder-path", default=None, help="fine-tuned encoder.pt from --local-validate")
+    ap.add_argument("--k-rev", type=int, default=3, help="S1 neighbours kept per S2/S3 record (reverse search)")
+    ap.add_argument("--nprobe", type=int, default=128, help="IVF lists searched per query (GPU makes 128 cheap)")
+    ap.add_argument("--encoder-path", default=None,
+                    help="fine-tuned encoder.pt; with --local-validate it skips fine-tuning")
     ap.add_argument("--params", default=None, help="params.json from --local-validate")
     args = ap.parse_args()
     Path(args.workdir).mkdir(parents=True, exist_ok=True)
