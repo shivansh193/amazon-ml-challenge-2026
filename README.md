@@ -50,8 +50,31 @@ apples-to-apples comparable across the 4 approaches.
 Local validation = macro F_0.5 on a 20% held-out split of train (441,365
 Source-1 entities), via each approach's `--local-validate`.
 
-**Approach 5 (country blocking + fine-tuned multilingual BERT embeddings +
-FAISS IVF + Jaro-Winkler) is our best so far: 0.7554 at threshold 0.80**, with
+**Approach 6 (approach 5's siamese retrieval + a multilingual cross-encoder
+reranker) is our best: 0.9686 at threshold 0.76** on 100k held-out entities.
+Stage 1 is approach 5's fine-tuned bi-encoder + IVF (K=10: 95.7% of true
+pairs retrieved, 87% of entities fully reachable). Stage 2 is
+distilbert-base-multilingual-cased trained on stage 1's own top-10 candidates
+for 120k train entities (1.2M pairs, i.e. the hard negatives it faces at test
+time). Final score = 0.7 x cross-encoder P(match) + 0.3 x cosine; Jaro-Winkler
+got zero weight. Kaggle T4 run (`kaggle_kernel_approach6/`), ~6.5h.
+
+| K | pair recall | entities fully reachable | best F_0.5 |
+|---|---|---|---|
+| 5 | 0.8732 | 0.6844 | 0.9584 |
+| 8 | 0.9503 | 0.8516 | 0.9681 |
+| **10** | 0.9569 | 0.8700 | **0.9686** |
+
+| threshold | 0.76 | 0.80 | 0.84 | 0.88 | 0.92 | 0.96 |
+|---|---|---|---|---|---|---|
+| macro F_0.5 (exclusive) | **0.9686** | 0.9684 | 0.9678 | 0.9663 | 0.9531 | 0.8379 |
+
+Unlike approach 5, extra candidates now pay off (K=10 > K=5): the
+cross-encoder separates look-alikes that cosine could not, so F is close to
+the retrieval ceiling.
+
+Approach 5 (country blocking + fine-tuned multilingual BERT embeddings +
+FAISS IVF + Jaro-Winkler) scored 0.7554 at threshold 0.80**, with
 only 5 candidates per S1 entity. It replaces token blocking entirely: at K=10
 it finds 95.7% of true pairs (87% of entities fully reachable, vs 76% for token
 blocking at K=20). Kaggle T4 run (`kaggle_kernel_approach5/`): bert-base-
@@ -96,7 +119,8 @@ lever -- features and blocking recall are.
 
 | Approach | Best macro F_0.5 | Threshold |
 |---|---|---|
-| 5: bert embeddings + IVF + Jaro-Winkler | **0.7554** | 0.80 (exclusive, K=5) |
+| 6: siamese retrieval + cross-encoder rerank | **0.9686** | 0.76 (exclusive, K=10) |
+| 5: bert embeddings + IVF + Jaro-Winkler | 0.7554 | 0.80 (exclusive, K=5) |
 | 4: cross-encoder | 0.6935 | 0.95 (exclusive) |
 | 2: ML classifier | 0.6274 | 0.85 (exclusive) |
 | 3: embeddings | 0.5879 | 0.85 |
