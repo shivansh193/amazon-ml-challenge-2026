@@ -47,3 +47,13 @@ alone (no dictionary) -- a fallback only.
 | 2 | `output/final_dict/fr035/matching_results.tsv` + `output/final_dict/main/candidate_pairs.tsv` | France alone at 0.35: keep it if it beats #1 |
 | 3 | `output/final_dict/main/matching_results_0.6.tsv` + main candidates | threshold 0.6 vs 0.5 (flat on validation) |
 | 4 | best so far, or `final_team/a2/` only if final_dict failed | |
+
+### 21:05 — combo_v1 (upload next)
+
+`output/combo_v1/`: approach 6 (leaderboard 0.955) as base, plus 143,178 records
+approach 6 left unassigned where approach 2 (teammate merge, threshold 0.5) and
+approach 4 (the 0.895 file, threshold 0.8) independently chose the same entity.
+Built with `scripts/combine_submissions.py --min-votes 2`; validator PASS.
+Rationale: for F0.5 an added pair helps when its precision exceeds ~F/1.25
+(~0.77 here), and approach 6's 5.5M pairs sit below the ~5.9M true pairs the
+train ownership rate (74% of records) implies.
