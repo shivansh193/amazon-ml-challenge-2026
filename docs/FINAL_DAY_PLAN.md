@@ -1,7 +1,15 @@
 # Final day plan — 27 Sep 2026
 
-Deadline: **~23:35 IST 27 Sep** (leaderboard countdown read 20h25m at ~03:10).
-Freeze new work by ~21:00; final upload by ~23:00.
+Deadline: **23:59 IST 27 Sep** (docs/guidelines.pdf). Freeze new work by
+~21:00; final upload by ~23:30.
+
+From docs/guidelines.pdf: max **5 submissions per day**; keep every
+submission's version history (docs/SUBMISSIONS.md); shortlisting uses BOTH
+public and private leaderboards; **only the top 100 teams are shortlisted**
+(top 30 were all >= 0.988, so the cut is likely ~0.985); required artefacts:
+a 1-2 page write-up (docs/Documentation_template.md sections) and source
+code with comments describing the functions; no simultaneous portal logins
+per participant.
 Top-10 cutoff is ~0.990 and still rising. Leaderboard shows us at 0.6227.
 
 ## Where we are (04:30)
