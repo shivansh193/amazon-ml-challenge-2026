@@ -61,15 +61,30 @@ def record_text(records: pd.DataFrame, fields: str = "name+address") -> pd.Serie
 _INDIC_SCRIPT_RE = r"[ऀ-ൿ]"
 
 
-def _char_topk(q_texts, p_texts, p_ids, k, max_df):
-    """Fit char-trigram TF-IDF on the pool, return each query's top-k pool ids."""
+def _reverse_additions(P, Q, p_ids, k, cap):
+    """Each pool record's own top-k queries (S1 entities), grouped per query and
+    capped at `cap` by score. S1 is deduplicated, so from a record's side its
+    true entity competes with few look-alikes -- while from the entity's side
+    every look-alike business brings its own ~4 near-identical records."""
+    from sparse_dot_topn import sp_matmul_topn
+
+    C = sp_matmul_topn(P, Q.T.tocsr(), top_n=k, sort=True, n_threads=os.cpu_count() or 1).tocoo()
+    by_query: dict[int, list[tuple[float, str]]] = {}
+    for row, col, val in zip(C.row, C.col, C.data):
+        by_query.setdefault(col, []).append((val, p_ids[row]))
+    return {j: [pid for _, pid in sorted(v, reverse=True)[:cap]] for j, v in by_query.items()}
+
+
+def _char_topk(q_texts, p_texts, p_ids, k, max_df, ngram_range=(3, 3), reverse_k=0, reverse_cap=10):
+    """Fit char n-gram TF-IDF on the pool, return each query's top-k pool ids
+    (plus reverse additions when reverse_k > 0)."""
     from sklearn.feature_extraction.text import TfidfVectorizer
 
     # max_df gets an absolute floor so small pools (tests, slices, the
     # targeted sub-pools below) keep their trigrams; min_df stays 1 because a
     # trigram seen in only one record (a typo variant, a single-record
     # entity) is its most distinctive feature
-    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 3), min_df=1,
+    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=ngram_range, min_df=1,
                           max_df=max(int(max_df * len(p_texts)), 50), sublinear_tf=True,
                           dtype=np.float32)
     try:
@@ -77,7 +92,11 @@ def _char_topk(q_texts, p_texts, p_ids, k, max_df):
     except ValueError:  # empty pool, or every text empty: nothing to retrieve
         return [[] for _ in range(len(q_texts))]
     Q = vec.transform(q_texts)
-    return [list(p_ids[cols]) for cols in topn(Q, P.T.tocsr(), k)]
+    found = [list(p_ids[cols]) for cols in topn(Q, P.T.tocsr(), k)]
+    if reverse_k > 0:
+        for j, extra in _reverse_additions(P, Q, p_ids, reverse_k, reverse_cap).items():
+            found[j] = list(dict.fromkeys(found[j] + extra))
+    return found
 
 
 def char_block_candidates(
@@ -88,6 +107,8 @@ def char_block_candidates(
     max_df: float = DEFAULT_MAX_DF,
     fields: str = "name+address",
     extra_k: int = 3,
+    ngram_range: tuple[int, int] = (3, 3),
+    reverse_k: int = 0,
     **_token_blocking_kwargs,
 ) -> dict[str, list[str]]:
     """Return dict[s1_entity_id, list[candidate_entity_id]] like block_candidates.
@@ -115,14 +136,14 @@ def char_block_candidates(
         if q.empty or p.empty:
             continue
         found = _char_topk(record_text(q, fields), record_text(p, fields),
-                           p["entity_id"].to_numpy(), max_candidates, max_df)
+                           p["entity_id"].to_numpy(), max_candidates, max_df, ngram_range, reverse_k)
         if extra_k > 0:
             for sub, field in ((p[p["_no_address"]], "name"), (p[p["_indic_name"]], "address")):
                 if sub.empty:
                     continue
                 q_text = q[field].fillna("") if field == "address" else record_text(q, "name")
                 p_text = sub[field].fillna("") if field == "address" else record_text(sub, "name")
-                extra = _char_topk(q_text, p_text, sub["entity_id"].to_numpy(), extra_k, max_df)
+                extra = _char_topk(q_text, p_text, sub["entity_id"].to_numpy(), extra_k, max_df, ngram_range)
                 found = [list(dict.fromkeys(a + b)) for a, b in zip(found, extra)]
         for s1_id, ids in zip(q["entity_id"], found):
             candidates[s1_id] = ids
