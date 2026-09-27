@@ -59,8 +59,11 @@ EMB_DIM = 256
 MAX_LEN = 64
 K_GRID = (3, 5, 8, 10)
 THRESHOLDS = np.round(np.arange(0.40, 0.99, 0.02), 2)  # coarse pass; refined in 0.005 steps around the best
-# k-means sample per IVF list: 256 is faiss's own cap per centroid (it subsamples above that)
+# k-means sample per IVF list: 256 is faiss's own cap per centroid (it subsamples above that).
+# Capped in points too: with 16*sqrt(n) cells the US pool would otherwise train on all 6.2M
+# vectors as float32 (+6.3GB RAM on a run that already peaked at 22.4GB of Kaggle's ~30GB).
 IVF_POINTS_PER_LIST = 256
+IVF_MAX_TRAIN_POINTS = 3_000_000
 
 _T0 = time.time()
 
@@ -330,12 +333,13 @@ def ivf_search(base, queries, k, nprobe=32, flat_below=50_000, chunk=500_000, me
             torch.cuda.empty_cache()  # hand the encoder's cached activations back before faiss allocates
         index = faiss.index_cpu_to_gpu(_gpu_resources(faiss), 0, index)
     if n >= flat_below:
-        sample = np.random.default_rng(0).choice(n, min(n, max(IVF_POINTS_PER_LIST * nlist, 200_000)), replace=False)
+        n_train = min(n, IVF_MAX_TRAIN_POINTS, max(IVF_POINTS_PER_LIST * nlist, 200_000))
+        sample = np.random.default_rng(0).choice(n, n_train, replace=False)
         index.train(np.asarray(base[np.sort(sample)], dtype=np.float32))
         if use_gpu:  # a plain attribute set is silently ignored on GPU indexes
             faiss.GpuParameterSpace().set_index_parameter(index, "nprobe", nprobe)
-        else:
-            index.nprobe = nprobe
+        else:  # CPU: nprobe 32 already took ~30 min per country; more would blow the time budget
+            index.nprobe = min(nprobe, 32)
     for s in range(0, n, chunk):
         index.add(np.asarray(base[s:s + chunk], dtype=np.float32))
     dists, ids = [], []
