@@ -343,8 +343,20 @@ def ivf_search(base, queries, k, nprobe=32, flat_below=50_000, chunk=500_000, me
     for s in range(0, n, chunk):
         index.add(np.asarray(base[s:s + chunk], dtype=np.float32))
     dists, ids = [], []
-    for s in range(0, len(queries), chunk):
-        dd, ii = index.search(np.asarray(queries[s:s + chunk], dtype=np.float32), k)
+    # GPU search allocates per query batch; 500k queries at nprobe 128 ran the T4 out of memory
+    step = 65_536 if use_gpu else chunk
+    for s in range(0, len(queries), step):
+        q = np.asarray(queries[s:s + step], dtype=np.float32)
+        try:
+            dd, ii = index.search(q, k)
+        except RuntimeError as err:  # GPU still out of memory: finish this index on the CPU
+            if not use_gpu:
+                raise
+            _log(f"faiss GPU search failed ({str(err)[:60]}...), finishing this index on CPU")
+            index, use_gpu = faiss.index_gpu_to_cpu(index), False
+            if hasattr(index, "nprobe"):
+                index.nprobe = min(nprobe, 32)
+            dd, ii = index.search(q, k)
         dists.append(dd if ip else 1.0 - dd / 2.0)
         ids.append(ii)
     return np.concatenate(dists), np.concatenate(ids)
@@ -424,6 +436,9 @@ def _candidates(enc, tok, s1, other, workdir, tag, k, k_rev, nprobe, s1_query_ma
                 metric="ip", cells_per_sqrt=4, reuse=False):
     v1 = encode_to_memmap(enc, tok, joint_texts(s1), Path(workdir) / f"{tag}_s1.npy", reuse=reuse)
     vo = encode_to_memmap(enc, tok, joint_texts(other), Path(workdir) / f"{tag}_other.npy", reuse=reuse)
+    enc.cpu()  # encoding is done; give faiss the whole GPU (the resident encoder + torch cache caused an OOM)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     s, o, sim = retrieve(v1, vo, _country(s1), _country(other), k, k_rev, nprobe, s1_query_mask,
                          metric=metric, cells_per_sqrt=cells_per_sqrt)
     del v1, vo
