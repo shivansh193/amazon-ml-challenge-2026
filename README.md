@@ -50,8 +50,27 @@ apples-to-apples comparable across the 4 approaches.
 Local validation = macro F_0.5 on a 20% held-out split of train (441,365
 Source-1 entities), via each approach's `--local-validate`.
 
-**Approach 4 (fine-tuned DistilBERT cross-encoder) is our best so far: 0.6935
-at threshold 0.95** (with exclusive assignment), vs 0.6274 for approach 2. Same
+**Approach 5 (country blocking + fine-tuned multilingual BERT embeddings +
+FAISS IVF + Jaro-Winkler) is our best so far: 0.7554 at threshold 0.80**, with
+only 5 candidates per S1 entity. It replaces token blocking entirely: at K=10
+it finds 95.7% of true pairs (87% of entities fully reachable, vs 76% for token
+blocking at K=20). Kaggle T4 run (`kaggle_kernel_approach5/`): bert-base-
+multilingual-cased fine-tuned 1 epoch on 400k train pairs, ~6.3h for validate +
+test. The grid search settled on 0.9 x embedding cosine + 0.1 x address
+Jaro-Winkler, so the fine-tuned embeddings carry almost all of the signal.
+
+| K | pair recall | entities fully reachable | best F_0.5 |
+|---|---|---|---|
+| **5** | 0.8746 | 0.6882 | **0.7554** |
+| 10 | 0.9571 | 0.8713 | 0.7554 (no gain) |
+| 20 | 0.9658 | 0.8956 | 0.7554 (no gain) |
+
+| threshold | 0.60 | 0.70 | 0.74 | 0.78 | **0.80** | 0.82 | 0.86 | 0.90 |
+|---|---|---|---|---|---|---|---|---|
+| macro F_0.5 (exclusive) | 0.6820 | 0.7316 | 0.7465 | 0.7544 | **0.7554** | 0.7530 | 0.7349 | 0.6743 |
+
+Approach 4 (fine-tuned DistilBERT cross-encoder) is next: 0.6935 at threshold
+0.95 (with exclusive assignment), vs 0.6274 for approach 2. Same
 blocking and recall ceiling, so the whole gain is better pair scoring. Kaggle
 T4 run (`kaggle_kernel_approach4/`): 1 epoch on 100k train entities (828k
 pairs, ~75 min), scored on a random 100k-entity slice of the same val split.
@@ -77,7 +96,8 @@ lever -- features and blocking recall are.
 
 | Approach | Best macro F_0.5 | Threshold |
 |---|---|---|
-| 4: cross-encoder | **0.6935** | 0.95 (exclusive) |
+| 5: bert embeddings + IVF + Jaro-Winkler | **0.7554** | 0.80 (exclusive, K=5) |
+| 4: cross-encoder | 0.6935 | 0.95 (exclusive) |
 | 2: ML classifier | 0.6274 | 0.85 (exclusive) |
 | 3: embeddings | 0.5879 | 0.85 |
 | 1: rule-based fuzzy | 0.5240 | 0.82 |
