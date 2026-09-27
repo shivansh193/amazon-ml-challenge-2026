@@ -723,6 +723,8 @@ def main():
         help="candidate retrieval: word-token blocking, or char-trigram TF-IDF "
         "(shared/char_blocking.py, robust to the typo noise that token blocking misses)",
     )
+    ap.add_argument("--candidates-file", nargs="+", default=None,
+                    help="score these candidate_pairs.tsv files instead of running retrieval")
     ap.add_argument("--name-dictionary", action="store_true",
                     help="translate native-script names with a dictionary learned from the training ground truth "
                     "(shared/name_dictionary.py)")
@@ -771,12 +773,23 @@ def main():
         print(f"shard {i}/{n}: {len(s1)} Source-1 entities", flush=True)
     all_s1_ids = list(s1["entity_id"])
 
-    candidates = block(
-        s1, s2, s3, max_candidates=args.max_candidates,
-        max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
-        use_phonetic=use_phonetic,
-    )
-    candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
+    if args.candidates_file:
+        # score given pairs only (e.g. scripts/key_candidates.py's supplementary pass)
+        from shared.submission import read_id_map
+        keep = set(all_s1_ids)
+        candidates = {}
+        for path in args.candidates_file:
+            for sid, ids in read_id_map(path).items():
+                if sid in keep and ids:
+                    candidates.setdefault(sid, []).extend(i for i in ids if i not in candidates.get(sid, []))
+        print(f"candidates file(s): {len(candidates)} entities, {sum(map(len, candidates.values()))} pairs", flush=True)
+    else:
+        candidates = block(
+            s1, s2, s3, max_candidates=args.max_candidates,
+            max_token_df=args.max_token_df, max_token_df_ratio=args.max_token_df_ratio,
+            use_phonetic=use_phonetic,
+        )
+        candidates = load_and_merge_candidates(candidates, args.extra_candidates, args.max_candidates)
     scored = predict_probs(clf, featurizer, candidates, s1, s2, s3)
     if args.dump_scores:
         # raw per-pair scores, for averaging with approach 4 later

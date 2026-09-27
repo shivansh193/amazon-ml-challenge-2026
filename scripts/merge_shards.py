@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--weight-b", type=float, default=0.5)
     ap.add_argument("--country-thresholds", nargs="+", default=[],
                     help="country=threshold overrides (lower-cased country label), e.g. france=0.7")
+    ap.add_argument("--scores-extra", nargs="+", default=None,
+                    help="supplementary scored pairs (e.g. approach 2 on key_candidates.py pairs); "
+                    "a pair already scored above keeps its score")
     ap.add_argument("--rule-pairs", default=None,
                     help="scripts/deterministic_rules.py output: records the model left unassigned go to the rule's entity")
     ap.add_argument("--rule-override", action="store_true",
@@ -68,6 +71,18 @@ def main():
         w = args.weight_b
         scored = {s: [(c, (1 - w) * p + w * b[s][c]) if c in b.get(s, {}) else (c, p) for c, p in v]
                   for s, v in scored.items()}
+    if args.scores_extra:
+        added = 0
+        for path in args.scores_extra:
+            with open(path, "rb") as f:
+                part = pickle.load(f)
+            for sid, pairs in part.items():
+                have = {c for c, _ in scored.get(sid, [])}
+                new = [(c, p) for c, p in pairs if c not in have]
+                if new:
+                    scored.setdefault(sid, []).extend(new)
+                    added += len(new)
+        print(f"scores-extra: {added} new pairs")
     if not args.no_exclusive:
         scored = exclusive_assignment(scored)
 
@@ -110,7 +125,11 @@ def main():
 
     candidates: dict[str, list[str]] = {}
     for path in args.candidates:
-        candidates.update({s: ids for s, ids in read_id_map(path).items() if ids})
+        for s, ids in read_id_map(path).items():
+            if ids:
+                have = candidates.setdefault(s, [])
+                seen = set(have)
+                have.extend(i for i in ids if i not in seen)
     for r, s in rules.items():
         if r not in candidates.setdefault(s, []):
             candidates[s].append(r)
